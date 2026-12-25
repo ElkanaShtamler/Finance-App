@@ -11,7 +11,7 @@ The backend syncs transactions from Leumi (credit cards + current account) and M
   - `sync.js` – main sync engine (scrapes banks, normalizes transactions, writes to Google Sheets).
   - `updateCategories.js` – retroactive categorization for all existing sheet rows using your rules.
   - `cleanupDuplicates.js` – helper script for removing old duplicates if needed.
-  - `rulesServer.js` – small Express server that the UI calls to change categories / split transactions and update Google Sheets + `User_Rules`.
+  - `api/`, `server/` – login, reading and editing transactions (Vercel functions). `rulesServer.js` runs the same API on this computer for development.
 - **Frontend (React + Vite)** – `client/`
   - `src/pages/Dashboard.jsx` – main screen (month picker and the three tabs: cash flow, transactions, trends).
   - `src/services/cashflow.js` – what is left to spend this month, with expected recurring income and bills.
@@ -148,13 +148,14 @@ node rulesServer.js
 Endpoints (high level):
 
 - `POST /api/rules/change-category`
-  - Body: `{ bankTransactionId, newCategory, vendorPattern }`
-  - Updates **all** transactions with the same (normalized) description to the new category.
-  - Persists a rule in `User_Rules` for future syncs.
+  - Body: `{ bankTransactionId, newCategory, wholeMerchant }`
+  - Changes that transaction only. With `wholeMerchant: true`, changes all expenses of the same merchant and saves a rule in `User_Rules` for future syncs.
+  - Money in can only be `הכנסות` or `לא תזרימי`. Split rows and rows in `לא תזרימי` are not changed with their merchant.
 - `POST /api/transactions/split`
-  - Body: `{ bankTransactionId, splits: [{ amount, category, note }, ...] }`
-  - Sets the original transaction amount to 0 and marks it as `(SPLIT_SOURCE)`.
-  - Adds new rows for each split with adjusted amount/category/description.
+  - Body: `{ bankTransactionId, splits: [{ amount, category }, ...] }`; the parts must add up to the transaction.
+  - Sets the original amount to 0, marks it as `(SPLIT_SOURCE)`, and adds a row for each part.
+
+The logic is in `server/edits.js`. Each edit reaches Google as one request, so it is saved completely or not at all.
 
 The server listens on this computer only (port 4001) and requires a signed-in session. If you change the port, update `client/vite.config.js`.
 

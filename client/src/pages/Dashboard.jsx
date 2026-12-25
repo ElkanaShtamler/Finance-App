@@ -16,8 +16,6 @@ const TABS = [
   { id: 'trends', label: 'מגמות', Icon: TrendingUp },
 ];
 
-const isSameRow = (a, b) => a._index === b._index;
-
 function MonthPicker({ months, index, onSelect }) {
   const month = months[index];
   const arrow = 'rounded-full p-2 text-brand hover:bg-brand-soft disabled:opacity-30';
@@ -125,32 +123,17 @@ export default function Dashboard() {
     );
   }, [rows]);
 
-  const handleCategoryChanged = (row, category, affected) => {
-    setRows((prev) => prev.map((r) => (isSameRow(r, row) ? { ...r, category } : r)));
+  // Shows what the sheet really holds after an edit
+  const handleSaved = async (text) => {
     setEditing(null);
-    setMessage(
-      affected > 1
-        ? `הקטגוריה נשמרה ב-${affected} עסקאות. השאר יתעדכנו כאן בטעינה הבאה.`
-        : 'הקטגוריה נשמרה.',
-    );
-  };
-
-  const handleSplit = (row, splits) => {
-    setRows((prev) =>
-      prev.flatMap((r) =>
-        isSameRow(r, row)
-          ? splits.map((part, i) => ({
-              ...r,
-              _index: `${r._index}#${i + 1}`,
-              bankTransactionId: `${r.bankTransactionId}#${i + 1}`,
-              amount: Math.sign(r.amount) * part.amount,
-              category: part.category,
-            }))
-          : [r],
-      ),
-    );
-    setEditing(null);
-    setMessage('הפיצול נשמר.');
+    setMessage(text);
+    try {
+      const { rows: sheetRows } = await fetchSheetRows();
+      setRows(sheetRows);
+    } catch (err) {
+      console.error(err);
+      setMessage(`${text} רעננו את העמוד כדי לראות את השינוי.`);
+    }
   };
 
   const reload = () => {
@@ -265,8 +248,7 @@ export default function Dashboard() {
           key={editing._index}
           row={editing}
           onClose={() => setEditing(null)}
-          onCategoryChanged={handleCategoryChanged}
-          onSplit={handleSplit}
+          onSaved={handleSaved}
         />
       )}
     </div>

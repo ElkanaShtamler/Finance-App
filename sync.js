@@ -7,6 +7,7 @@ const { JWT } = require('google-auth-library');
 const { CompanyTypes, createScraper } = require('israeli-bank-scrapers');
 const puppeteer = require('puppeteer');
 const { addMonths, format, parseISO, isValid } = require('date-fns');
+const { normalizeDescriptionForRules, normalizeRuleText } = require('./server/merchant');
 
 const {
   GOOGLE_SHEETS_SPREADSHEET_ID,
@@ -340,7 +341,7 @@ async function getOrCreateUserRulesSheet(doc) {
 }
 
 /**
- * True for both sides of a split made by rulesServer.js: the zeroed source row
+ * True for both sides of a split made in the site (server/edits.js): the zeroed source row
  * (category marked "(SPLIT_SOURCE)") and its parts (ID suffix "#1", "#2", ...).
  */
 function isSplitRow(row) {
@@ -465,20 +466,6 @@ function buildUniqueTransactionKey(dateValue, description, amountValue) {
   const amountStr = amount.toFixed(2);
 
   return [dateStr, normalizedDescription, amountStr].join('|');
-}
-
-function normalizeDescriptionForRules(description) {
-  if (!description) return '';
-  let text = String(description)
-    .replace(/₪/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  // Remove tokens that look like pure amounts (numbers with optional comma/decimal and optional minus)
-  text = text
-    .split(' ')
-    .filter((token) => !/^[-−]?\d[\d,\.]*$/.test(token))
-    .join(' ');
-  return text.trim();
 }
 
 /**
@@ -1278,15 +1265,6 @@ async function scrapeLeumiCardsUI({ username, password, cards, monthsBack = 12, 
 }
 
 let CURRENT_USER_RULES = [];
-
-/** Merchant text for comparing with rules: no quotes, punctuation, amounts or "(2/3)". */
-function normalizeRuleText(text) {
-  return normalizeDescriptionForRules(String(text || '').replace(/\(\d+\/\d+\)\s*$/, ''))
-    .toLowerCase()
-    .replace(/["'״׳]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
-}
 
 /** Category of the best rule: an exact merchant, else the longest whole-word match. */
 function matchUserRule(description, rules) {

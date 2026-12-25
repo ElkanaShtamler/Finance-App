@@ -9,9 +9,9 @@ const ERRORS = {
   signed_out: 'השינוי לא נשמר כי החיבור פג. רעננו את העמוד והתחברו שוב.',
   split_transaction_protected: 'זה חלק מעסקה מפוצלת, ואי אפשר לשנות אותו מכאן.',
   transaction_not_found: 'העסקה לא נמצאה בגיליון. רעננו את העמוד ונסו שוב.',
+  save_unconfirmed: 'לא קיבלנו אישור שהשינוי נשמר. רעננו את העמוד ובדקו לפני שמנסים שוב.',
 };
-const SERVER_ERROR =
-  'השינוי לא נשמר. עריכה מהאפליקציה עדיין לא מחוברת לשרת, ובינתיים אפשר לשנות קטגוריה ישירות בגיליון.';
+const SAVE_ERROR = 'השינוי לא נשמר. נסו שוב בעוד רגע.';
 
 const toCents = (value) => Math.round((Number(value) || 0) * 100);
 
@@ -32,9 +32,10 @@ function CategorySelect({ value, options, onChange, label }) {
   );
 }
 
-export default function EditTransaction({ row, onClose, onCategoryChanged, onSplit }) {
+export default function EditTransaction({ row, onClose, onSaved }) {
   const dialogRef = useRef(null);
   const isIncome = row.amount > 0;
+  const isSplitPart = /#\d+$/.test(row.bankTransactionId);
   const options = isIncome
     ? ['הכנסות', NON_CASHFLOW_CATEGORY]
     : CATEGORY_OPTIONS.filter((name) => name !== 'הכנסות');
@@ -60,28 +61,33 @@ export default function EditTransaction({ row, onClose, onCategoryChanged, onSpl
     try {
       await action();
     } catch (e) {
-      setError(ERRORS[e.message] || SERVER_ERROR);
+      setError(ERRORS[e.message] || SAVE_ERROR);
       setSaving(false);
     }
   };
 
-  const saveCategory = () =>
+  const saveCategory = (wholeMerchant) =>
     save(async () => {
-      const { affected } = await changeCategory(row, category);
-      onCategoryChanged(row, category, affected);
+      const { affected } = await changeCategory(row, category, wholeMerchant);
+      onSaved(affected > 1 ? `הקטגוריה נשמרה ב-${affected} עסקאות.` : 'הקטגוריה נשמרה.');
     });
 
   const saveSplit = () =>
     save(async () => {
-      const splits = parts.map((part) => ({ ...part, amount: toCents(part.amount) / 100 }));
+      const splits = parts.map((part) => ({
+        amount: toCents(part.amount) / 100,
+        category: part.category,
+      }));
       await splitTransaction(row, splits);
-      onSplit(row, splits);
+      onSaved('הפיצול נשמר.');
     });
 
   const updatePart = (index, change) =>
     setParts(parts.map((part, i) => (i === index ? { ...part, ...change } : part)));
 
-  const onlyThisOne = category === NON_CASHFLOW_CATEGORY || row.category === NON_CASHFLOW_CATEGORY;
+  const isChanged = category !== row.category;
+  // Leaving money out of the cash flow is decided one transaction at a time, and so is income
+  const canChangeMerchant = !isIncome && category !== NON_CASHFLOW_CATEGORY;
 
   return (
     <dialog
@@ -114,7 +120,9 @@ export default function EditTransaction({ row, onClose, onCategoryChanged, onSpl
           <Money value={row.amount} cents />
         </p>
 
-        {!parts && (
+        {isSplitPart && <p className="rounded-xl bg-page px-4 py-3">{ERRORS.split_transaction_protected}</p>}
+
+        {!isSplitPart && !parts && (
           <div className="space-y-3">
             <h3 className="font-semibold">קטגוריה</h3>
             <CategorySelect
@@ -123,26 +131,36 @@ export default function EditTransaction({ row, onClose, onCategoryChanged, onSpl
               options={options}
               onChange={setCategory}
             />
-            <p className="text-sm text-muted">
-              {onlyThisOne
-                ? 'השינוי יחול רק על העסקה הזו.'
-                : 'השינוי יחול על כל העסקאות של בית העסק, גם בעתיד.'}
-            </p>
+            {canChangeMerchant && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => saveCategory(true)}
+                className="w-full rounded-xl bg-brand px-3 py-2.5 text-white disabled:opacity-40"
+              >
+                <span className="block font-semibold">
+                  {saving ? 'שומר…' : 'לכל העסקאות של בית העסק'}
+                </span>
+                <span className="block text-sm">גם בחודשים קודמים וגם בעתיד</span>
+              </button>
+            )}
             <button
               type="button"
-              disabled={saving || category === row.category}
-              onClick={saveCategory}
-              className="w-full rounded-xl bg-brand py-3 font-semibold text-white disabled:opacity-40"
+              disabled={saving || !isChanged}
+              onClick={() => saveCategory(false)}
+              className={`w-full rounded-xl py-3 font-semibold disabled:opacity-40 ${
+                canChangeMerchant ? 'bg-brand-soft text-brand' : 'bg-brand text-white'
+              }`}
             >
-              {saving ? 'שומר…' : 'שמירת הקטגוריה'}
+              {saving && !canChangeMerchant ? 'שומר…' : 'רק לעסקה הזו'}
             </button>
             <button
               type="button"
               disabled={saving}
               onClick={() =>
                 setParts([
-                  { amount: '', category: current, note: '' },
-                  { amount: '', category: current, note: '' },
+                  { amount: '', category: current },
+                  { amount: '', category: current },
                 ])
               }
               className="w-full rounded-xl border border-line py-3 font-semibold text-brand"
@@ -189,7 +207,7 @@ export default function EditTransaction({ row, onClose, onCategoryChanged, onSpl
             ))}
             <button
               type="button"
-              onClick={() => setParts([...parts, { amount: '', category: current, note: '' }])}
+              onClick={() => setParts([...parts, { amount: '', category: current }])}
               className="flex items-center gap-1 py-1 font-semibold text-brand"
             >
               <Plus className="size-4" aria-hidden /> הוספת חלק
