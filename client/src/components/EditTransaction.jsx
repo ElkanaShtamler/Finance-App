@@ -6,6 +6,7 @@ import { categoryLabel, formatFullDay } from '../utils/format';
 import Money from './Money';
 
 const ERRORS = {
+  signed_out: 'השינוי לא נשמר כי החיבור פג. רעננו את העמוד והתחברו שוב.',
   split_transaction_protected: 'זה חלק מעסקה מפוצלת, ואי אפשר לשנות אותו מכאן.',
   transaction_not_found: 'העסקה לא נמצאה בגיליון. רעננו את העמוד ונסו שוב.',
 };

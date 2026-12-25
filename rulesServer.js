@@ -8,11 +8,22 @@ const {
   isSplitRow,
   CATEGORY_LABELS,
 } = require('./sync');
+const { hasSession } = require('./server/auth');
 
 const app = express();
 const PORT = process.env.RULES_PORT || 4001;
 
 app.use(express.json());
+
+// The same handlers that run on Vercel
+app.all('/api/login', require('./api/login'));
+app.all('/api/logout', require('./api/logout'));
+app.all('/api/transactions', require('./api/transactions'));
+
+// Everything below changes the sheet
+app.use('/api', (req, res, next) =>
+  hasSession(req) ? next() : res.status(401).json({ error: 'signed_out' }),
+);
 
 app.post('/api/rules/change-category', async (req, res) => {
   try {
@@ -169,7 +180,8 @@ app.post('/api/transactions/split', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+// This computer only, not the whole network
+app.listen(PORT, '127.0.0.1', () => {
   // eslint-disable-next-line no-console
   console.log(`Rules server listening on http://localhost:${PORT}`);
 });

@@ -156,7 +156,7 @@ Endpoints (high level):
   - Sets the original transaction amount to 0 and marks it as `(SPLIT_SOURCE)`.
   - Adds new rows for each split with adjusted amount/category/description.
 
-Adjust ports / CORS in `rulesServer.js` and the frontend service layer if you change any defaults.
+The server listens on this computer only (port 4001) and requires a signed-in session. If you change the port, update `client/vite.config.js`.
 
 ---
 
@@ -171,26 +171,24 @@ npm run dev
 
 Then open the printed `http://localhost:5173` URL in your browser.
 
+The local API must run too, from the project root: `node rulesServer.js`.
+
 Key behaviour:
 
 - **Financial months** are defined from the **10th to the 9th**.
-- You can select a month from the dropdown / pills at the top.
-- Summary cards show:
-  - Total expenses, income, etc. for that financial month.
-  - `Income (month)` is clickable and opens an inline panel with income details.
-- Category boxes:
-  - Ordered in the custom Hebrew order you defined.
-  - Show:
-    - Total spend per category (for the selected month).
-    - A progress bar vs. the 6‑month average.
-    - Weekly breakdown (Week 1–4; 10th–9th logic).
-  - Clicking a category:
-    - Expands an inline panel under that category.
-    - Lets you choose **Week 1/2/3/4** and then see only that week’s transactions.
-- Each transaction has a pencil icon:
-  - Clicking it opens an inline editor directly under the row:
-    - **Change Category** – saves a rule and optionally updates all similar rows.
-    - **Split Transaction** – break one transaction into multiple categorized parts.
+- **Cash flow** tab: what is left to spend, including expected recurring income and bills, then income, fixed and variable expenses by week and category.
+- **Transactions** tab: search in the selected month. A tap on a transaction opens the category and split editor.
+- **Trends** tab: income against expenses over six months.
+
+---
+
+## Login and Secure Data Access
+
+The site has no public data link. `api/` runs on Vercel and reads the private sheet only for a signed-in visitor.
+
+- `node scripts/setup-login.js` creates the password (`credentials/app-password.txt`), the local settings in `.env`, and `credentials/vercel.env` with the variables to import in Vercel. `--reset` replaces the password and signs everyone out.
+- The Vercel project's **Root Directory** must be the repository root, so that `api/` is deployed.
+- A session lasts 30 days. Ten wrong passwords block an address for 15 minutes (per server instance).
 
 ---
 

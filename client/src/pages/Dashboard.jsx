@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, List, TrendingUp, Wallet } from 'lucide-react';
 import CashflowView from '../components/CashflowView';
 import EditTransaction from '../components/EditTransaction';
+import Login from '../components/Login';
 import TransactionsView from '../components/TransactionsView';
 import TrendsView from '../components/TrendsView';
 import { buildCashflow, buildMonths } from '../services/cashflow';
-import { fetchSheetRows } from '../services/sheetService';
+import { signOut } from '../services/session';
+import { SignedOutError, fetchSheetRows } from '../services/sheetService';
 import { formatDay } from '../utils/format';
 
 const TABS = [
@@ -93,6 +95,10 @@ export default function Dashboard() {
       })
       .catch((err) => {
         if (cancelled) return;
+        if (err instanceof SignedOutError) {
+          setStatus('signedOut');
+          return;
+        }
         console.error(err);
         setStatus('error');
       });
@@ -147,11 +153,29 @@ export default function Dashboard() {
     setMessage('הפיצול נשמר.');
   };
 
+  const reload = () => {
+    setStatus('loading');
+    setAttempt(attempt + 1);
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+      setRows([]);
+      setStatus('signedOut');
+    } catch (err) {
+      console.error(err);
+      setMessage('היציאה לא הצליחה. נסו שוב.');
+    }
+  };
+
   const openMonth = (key) => {
     setMonthKey(key);
     setTab('cashflow');
     window.scrollTo(0, 0);
   };
+
+  if (status === 'signedOut') return <Login onSignedIn={reload} />;
 
   return (
     <div className="mx-auto max-w-xl px-4 pt-5 pb-28">
@@ -167,10 +191,7 @@ export default function Dashboard() {
             <p>לא הצלחנו לטעון את הנתונים מהגיליון.</p>
             <button
               type="button"
-              onClick={() => {
-                setStatus('loading');
-                setAttempt(attempt + 1);
-              }}
+              onClick={reload}
               className="rounded-xl bg-brand px-6 py-3 font-semibold text-white"
             >
               לנסות שוב
@@ -192,6 +213,13 @@ export default function Dashboard() {
                 העסקה האחרונה שנקלטה: {formatDay(lastDate)}
               </p>
             )}
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="mx-auto mt-2 block p-2 text-sm text-muted underline underline-offset-4"
+            >
+              יציאה
+            </button>
           </>
         )}
       </main>
