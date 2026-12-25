@@ -8,6 +8,7 @@ const {
 const {
   normalizeAmountValue,
   buildUniqueTransactionKey,
+  isSplitRow,
 } = require('./sync');
 
 async function cleanupDuplicates() {
@@ -21,13 +22,21 @@ async function cleanupDuplicates() {
 
   const seen = new Set();
   let deleted = 0;
+  let splitRowsKept = 0;
 
   // Iterate from oldest to newest so we keep the first occurrence
   for (const row of rows) {
+    // Equal parts of one split look identical but are not duplicates
+    // Rows numbered |x2, |x3... by the sync are real repeated purchases
+    const isRepeat = /\|x\d+$/.test(String(row.get('Bank_Transaction_ID') || ''));
+    if (isSplitRow(row) || isRepeat) {
+      splitRowsKept += 1;
+      continue;
+    }
     const key = buildUniqueTransactionKey(
-      row.Date,
-      row.Description,
-      normalizeAmountValue(row.Amount),
+      row.get('Date'),
+      row.get('Description'),
+      normalizeAmountValue(row.get('Amount')),
     );
 
     if (seen.has(key)) {
@@ -40,7 +49,7 @@ async function cleanupDuplicates() {
     }
   }
 
-  console.log(`Duplicate cleanup complete. Deleted ${deleted} rows.`);
+  console.log(`Duplicate cleanup complete. Deleted ${deleted} rows, kept ${splitRowsKept} split or repeated rows.`);
 }
 
 cleanupDuplicates().catch((err) => {

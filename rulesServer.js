@@ -1,15 +1,18 @@
 const express = require('express');
-const bodyParser = require('body-parser');
 const {
   getGoogleDoc,
   getOrCreateTransactionsSheet,
   getOrCreateUserRulesSheet,
+  normalizeAmountValue,
+  normalizeDescriptionForRules,
+  isSplitRow,
+  CATEGORY_LABELS,
 } = require('./sync');
 
 const app = express();
 const PORT = process.env.RULES_PORT || 4001;
 
-app.use(bodyParser.json());
+app.use(express.json());
 
 app.post('/api/rules/change-category', async (req, res) => {
   try {
@@ -28,31 +31,47 @@ app.post('/api/rules/change-category', async (req, res) => {
     ]);
 
     const target = txRows.find(
-      (r) => String(r.Bank_Transaction_ID || '').trim() === String(bankTransactionId).trim(),
+      (r) => String(r.get('Bank_Transaction_ID') || '').trim() === String(bankTransactionId).trim(),
     );
-    const { normalizeDescriptionForRules } = require('./sync');
-    const baseDescription = target ? target.Description || '' : '';
+    // Split categories were chosen by hand – refuse before touching rows or rules
+    if (target && isSplitRow(target)) {
+      return res.status(409).json({ error: 'split_transaction_protected' });
+    }
+    const baseDescription = target ? target.get('Description') || '' : '';
     const rawPattern = (vendorPattern || baseDescription) || '';
     const pattern = normalizeDescriptionForRules(rawPattern);
 
     let affected = 0;
 
+    // Leaving a transaction out of the cash flow concerns that transaction only:
+    // no similar rows and no rule. The same goes for bringing it back.
+    const { NON_CASHFLOW } = CATEGORY_LABELS;
+    if (newCategory === NON_CASHFLOW || (target && target.get('Category') === NON_CASHFLOW)) {
+      if (!target) return res.status(404).json({ error: 'transaction_not_found' });
+      target.set('Category', newCategory);
+      await target.save();
+      return res.json({ ok: true, affected: 1 });
+    }
+    const isIncome = (row) => normalizeAmountValue(row.get('Amount')) > 0;
+
     if (pattern) {
       // Bulk-update all rows with the same description
       // eslint-disable-next-line no-restricted-syntax
       for (const row of txRows) {
-        const desc = normalizeDescriptionForRules(row.Description || '');
+        if (isSplitRow(row) || row.get('Category') === NON_CASHFLOW) continue;
+        // A refund or transfer from the same merchant is not the same kind of row
+        if (target && isIncome(row) !== isIncome(target)) continue;
+        const desc = normalizeDescriptionForRules(row.get('Description') || '');
         if (!desc) continue;
         if (desc.toLowerCase() !== pattern.toLowerCase()) continue;
-        if (row.Category === newCategory) continue;
-        // eslint-disable-next-line no-await-in-loop
-        row.Category = newCategory;
+        if (row.get('Category') === newCategory) continue;
+        row.set('Category', newCategory);
         // eslint-disable-next-line no-await-in-loop
         await row.save();
         affected += 1;
       }
     } else if (target) {
-      target.Category = newCategory;
+      target.set('Category', newCategory);
       // eslint-disable-next-line no-await-in-loop
       await target.save();
       affected = 1;
@@ -61,12 +80,12 @@ app.post('/api/rules/change-category', async (req, res) => {
     if (pattern) {
       const existing = ruleRows.find(
         (r) =>
-          normalizeDescriptionForRules(r.Vendor_Pattern || '')
+          normalizeDescriptionForRules(r.get('Vendor_Pattern') || '')
             .toLowerCase()
             === pattern.toLowerCase(),
       );
       if (existing) {
-        existing.Category = newCategory;
+        existing.set('Category', newCategory);
         // eslint-disable-next-line no-await-in-loop
         await existing.save();
       } else {
@@ -99,13 +118,13 @@ app.post('/api/transactions/split', async (req, res) => {
     const rows = await txSheet.getRows();
 
     const source = rows.find(
-      (r) => String(r.Bank_Transaction_ID || '').trim() === String(bankTransactionId).trim(),
+      (r) => String(r.get('Bank_Transaction_ID') || '').trim() === String(bankTransactionId).trim(),
     );
     if (!source) {
       return res.status(404).json({ error: 'transaction_not_found' });
     }
 
-    const originalAmount = Number(source.Amount) || 0;
+    const originalAmount = normalizeAmountValue(source.get('Amount'));
     if (!originalAmount) {
       return res.status(400).json({ error: 'source_amount_zero' });
     }
@@ -116,19 +135,19 @@ app.post('/api/transactions/split', async (req, res) => {
     splits.forEach((s, idx) => {
       const part = Number(s.amount) || 0;
       if (!part) return;
-      const cat = s.category || source.Category || '';
+      const cat = s.category || source.get('Category') || '';
       const note = s.note || '';
 
       rowsToAdd.push({
-        Date: source.Date,
+        Date: source.get('Date'),
         Amount: sign * Math.abs(part),
-        Description: note ? `${source.Description} (${note})` : source.Description,
+        Description: note ? `${source.get('Description')} (${note})` : source.get('Description'),
         Category: cat,
-        Provider: source.Provider,
-        Bank_Transaction_ID: `${source.Bank_Transaction_ID || bankTransactionId}#${idx + 1}`,
-        Owner: source.Owner,
-        Account_Name: source.Account_Name,
-        User_Name: source.User_Name,
+        Provider: source.get('Provider'),
+        Bank_Transaction_ID: `${source.get('Bank_Transaction_ID') || bankTransactionId}#${idx + 1}`,
+        Owner: source.get('Owner'),
+        Account_Name: source.get('Account_Name'),
+        User_Name: source.get('User_Name'),
       });
     });
 
@@ -138,8 +157,8 @@ app.post('/api/transactions/split', async (req, res) => {
 
     await txSheet.addRows(rowsToAdd);
 
-    source.Amount = 0;
-    source.Category = `${source.Category || ''} (SPLIT_SOURCE)`;
+    source.set('Amount', 0);
+    source.set('Category', `${source.get('Category') || ''} (SPLIT_SOURCE)`);
     await source.save();
 
     return res.json({ ok: true, created: rowsToAdd.length });

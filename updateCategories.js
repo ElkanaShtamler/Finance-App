@@ -7,43 +7,16 @@ const { JWT } = require('google-auth-library');
 const {
   getGoogleDoc,
   getOrCreateTransactionsSheet,
-  categorizeDescription,
-  normalizeDescriptionForRules,
+  loadUserRules,
+  matchUserRule,
+  pickCategory,
+  normalizeAmountValue,
+  isSplitRow,
+  CATEGORY_LABELS,
 } = require('./sync');
 
 const USER_RULES_SHEET_TITLE = 'User_Rules';
 const { GOOGLE_SHEETS_SPREADSHEET_ID } = process.env;
-
-async function loadUserRules(doc) {
-  const sheet = doc.sheetsByTitle[USER_RULES_SHEET_TITLE];
-  if (!sheet) return [];
-  await sheet.loadHeaderRow();
-  const rows = await sheet.getRows();
-  const rules = [];
-  for (const row of rows) {
-    const pattern = (row.Vendor_Pattern || row.Pattern || '').trim();
-    const category = (row.Category || '').trim();
-    const disabled =
-      String(row.Disabled || '').trim().toLowerCase() === 'true' ||
-      String(row.Enabled || '').trim().toLowerCase() === 'false';
-    if (!pattern || !category || disabled) continue;
-    rules.push({ pattern, category });
-  }
-  return rules;
-}
-
-function getCategoryFromUserRules(description, rules) {
-  if (!description || !rules.length) return null;
-  const text = normalizeDescriptionForRules(description).toLowerCase();
-  for (const rule of rules) {
-    const pat = normalizeDescriptionForRules(rule.pattern || '').toLowerCase();
-    if (!pat) continue;
-    if (text.includes(pat)) {
-      return rule.category || null;
-    }
-  }
-  return null;
-}
 
 async function createSheetsAuth() {
   if (!GOOGLE_SHEETS_SPREADSHEET_ID) {
@@ -77,35 +50,33 @@ async function updateExistingCategories() {
   console.log(`Loaded ${rows.length} rows from sheet.`);
 
   const changes = [];
+  let splitRowsSkipped = 0;
 
   for (const row of rows) {
-    const description = row.Description || '';
-    const amount = Number(row.Amount) || 0;
-    const userCategory = getCategoryFromUserRules(description, userRules);
-    let newCategory;
-    if (userCategory) {
-      newCategory = userCategory;
-    } else if (amount > 0) {
-      newCategory = 'הכנסות';
-    } else {
-      newCategory = categorizeDescription(description);
+    // Split categories were chosen by hand – never re-categorize them
+    if (isSplitRow(row)) {
+      splitRowsSkipped += 1;
+      continue;
     }
+    const description = row.get('Description') || '';
+    const amount = normalizeAmountValue(row.get('Amount'));
+    const current = String(row.get('Category') || '').trim();
+    // Set by hand for this transaction only
+    if (current === CATEGORY_LABELS.NON_CASHFLOW) continue;
+    // Without a rule, only fill rows that have no specific category yet
+    const hasRule = amount <= 0 && matchUserRule(description, userRules);
+    if (!hasRule && current && current !== CATEGORY_LABELS.VARIABLE) continue;
+    const newCategory = pickCategory(description, amount, userRules);
 
-    if (row.Category !== newCategory) {
+    if (row.get('Category') !== newCategory) {
       changes.push({
-        rowNumber: row._rowNumber,
-        Date: row.Date,
-        Amount: row.Amount,
-        Description: row.Description,
+        rowNumber: row.rowNumber,
         Category: newCategory,
-        Provider: row.Provider,
-        Bank_Transaction_ID: row.Bank_Transaction_ID,
-        Owner: row.Owner,
-        Account_Name: row.Account_Name,
-        User_Name: row.User_Name,
       });
     }
   }
+
+  console.log(`Skipped ${splitRowsSkipped} split rows.`);
 
   if (!changes.length) {
     console.log('No category changes needed.');
@@ -116,25 +87,19 @@ async function updateExistingCategories() {
 
   const auth = await createSheetsAuth();
   const batchSize = 100;
+  const categoryIndex = sheet.headerValues.indexOf('Category');
+  if (categoryIndex === -1) {
+    throw new Error('Category column not found in Transactions sheet');
+  }
+  const categoryColumn = String.fromCharCode(65 + categoryIndex);
 
   for (let i = 0; i < changes.length; i += batchSize) {
     const chunk = changes.slice(i, i + batchSize);
     const data = chunk.map((ch) => ({
-      range: `'Transactions'!A${ch.rowNumber}:I${ch.rowNumber}`,
+      // Write only the Category cell, so no other column can be overwritten
+      range: `'Transactions'!${categoryColumn}${ch.rowNumber}`,
       majorDimension: 'ROWS',
-      values: [
-        [
-          ch.Date || '',
-          ch.Amount ?? '',
-          ch.Description || '',
-          ch.Category || '',
-          ch.Provider || '',
-          ch.Bank_Transaction_ID || '',
-          ch.Owner || '',
-          ch.Account_Name || '',
-          ch.User_Name || '',
-        ],
-      ],
+      values: [[ch.Category]],
     }));
 
     // eslint-disable-next-line no-await-in-loop

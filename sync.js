@@ -6,7 +6,7 @@ const { GoogleSpreadsheet } = require('google-spreadsheet');
 const { JWT } = require('google-auth-library');
 const { CompanyTypes, createScraper } = require('israeli-bank-scrapers');
 const puppeteer = require('puppeteer');
-const { format, parseISO, isValid } = require('date-fns');
+const { addMonths, format, parseISO, isValid } = require('date-fns');
 
 const {
   GOOGLE_SHEETS_SPREADSHEET_ID,
@@ -56,6 +56,8 @@ const CATEGORY_LABELS = {
   LEISURE: 'פנאי',
   CLOTHING: 'ביגוד והנעלה',
   VARIABLE: 'הוצאות משתנות',
+  // Transfers and other money that is neither income nor spending; not in any total
+  NON_CASHFLOW: 'לא תזרימי',
 };
 
 /**
@@ -212,8 +214,22 @@ const CATEGORY_MAP = {
 
 const DEFAULT_CATEGORY = CATEGORY_LABELS.VARIABLE;
 
+// Process exit codes (documented in README, returned by daily_sync.bat)
+const EXIT_CODES = {
+  OK: 0,
+  FATAL: 1, // unexpected error, e.g. Google Sheets unavailable
+  PARTIAL: 2, // some sources failed, the rest were synced
+  ALL_FAILED: 3, // every source failed, or none is configured
+};
+
+function getSyncExitCode({ attempted, failures }) {
+  if (attempted === 0 || failures.length >= attempted) return EXIT_CODES.ALL_FAILED;
+  return failures.length ? EXIT_CODES.PARTIAL : EXIT_CODES.OK;
+}
+
 function categorizeDescription(description) {
-  const text = description ? String(description).toLowerCase() : '';
+  // Trailing space: some keywords (e.g. "בר ") end with one to match whole words only
+  const text = description ? `${String(description).toLowerCase()} ` : '';
 
   for (const [category, keywords] of Object.entries(CATEGORY_MAP)) {
     for (const keyword of keywords) {
@@ -296,11 +312,11 @@ async function loadUserRules(doc) {
   const rows = await sheet.getRows();
   const rules = [];
   for (const row of rows) {
-    const pattern = (row.Vendor_Pattern || row.Pattern || '').trim();
-    const category = (row.Category || '').trim();
+    const pattern = (row.get('Vendor_Pattern') || row.get('Pattern') || '').trim();
+    const category = (row.get('Category') || '').trim();
     const disabled =
-      String(row.Disabled || '').trim().toLowerCase() === 'true' ||
-      String(row.Enabled || '').trim().toLowerCase() === 'false';
+      String(row.get('Disabled') || '').trim().toLowerCase() === 'true' ||
+      String(row.get('Enabled') || '').trim().toLowerCase() === 'false';
     if (!pattern || !category || disabled) continue;
     rules.push({ pattern, category });
   }
@@ -324,6 +340,16 @@ async function getOrCreateUserRulesSheet(doc) {
 }
 
 /**
+ * True for both sides of a split made by rulesServer.js: the zeroed source row
+ * (category marked "(SPLIT_SOURCE)") and its parts (ID suffix "#1", "#2", ...).
+ */
+function isSplitRow(row) {
+  const category = String(row.get('Category') || '');
+  const id = String(row.get('Bank_Transaction_ID') || '').trim();
+  return category.includes('(SPLIT_SOURCE)') || /#\d+$/.test(id);
+}
+
+/**
  * Transaction Hash = Date + Description + Amount + User_Name (normalized).
  * Used to deduplicate: same hash => same transaction => do not add again.
  */
@@ -343,8 +369,13 @@ async function getExistingTransactionHashes(sheet) {
 
   for (const row of rows) {
     const hash =
-      row.Bank_Transaction_ID ||
-      getTransactionHash(row.Date, row.Description, row.Amount, row.User_Name);
+      row.get('Bank_Transaction_ID') ||
+      getTransactionHash(
+        row.get('Date'),
+        row.get('Description'),
+        row.get('Amount'),
+        row.get('User_Name'),
+      );
     if (hash) hashes.add(hash);
   }
 
@@ -360,7 +391,11 @@ async function getExistingBaseTransactionKeys(sheet) {
   const rows = await sheet.getRows();
   const keys = new Set();
   for (const row of rows) {
-    const key = buildUniqueTransactionKey(row.Date, row.Description, row.Amount);
+    const key = buildUniqueTransactionKey(
+      row.get('Date'),
+      row.get('Description'),
+      row.get('Amount'),
+    );
     if (key) keys.add(key);
   }
   return keys;
@@ -397,6 +432,8 @@ function normalizeAmountValue(raw) {
   if (raw == null || raw === '') return 0;
   if (typeof raw === 'number') return raw;
   let normalized = String(raw)
+    // Strip RTL/LTR marks that Sheets adds to formatted currency values
+    .replace(/[\u200e\u200f\u202a-\u202e]/g, '')
     .replace(/₪/g, '')
     .replace(/,/g, '')
     .replace(/\s+/g, ' ')
@@ -478,29 +515,7 @@ function mapTransactionToRow(providerLabel, providerKey, account, txn, ownerLabe
     description = `${description} (${number}/${total})`;
   }
 
-  // Leumi cards UI scraping often yields amounts without sign (sign is visual).
-  // For Leumi card last4 5544/5585 we treat amounts as expenses (negative)
-  // unless there's an explicit minus or refund/credit hint in the text.
-  const accountLast4 = getLast4FromAccount(account);
-  if (providerLabel === 'Leumi' && (accountLast4 === '5544' || accountLast4 === '5585')) {
-    const rawAmountStr = txn?.chargedAmount != null ? String(txn.chargedAmount) : '';
-    const hasExplicitMinus = /-/.test(rawAmountStr) || /-/.test(String(txn?.originalAmount ?? ''));
-    const looksLikeRefund = /זיכוי|החזר|Refund|Chargeback/i.test(description);
-    if (!hasExplicitMinus && !looksLikeRefund && amount > 0) {
-      amount = -amount;
-    }
-  }
-
-  // Prefer explicit user rules if exist, then fall back to rule engine
-  const userCategory = applyUserRules(description);
-  let autoCategory;
-  if (userCategory) {
-    autoCategory = userCategory;
-  } else if (amount > 0) {
-    autoCategory = CATEGORY_LABELS.INCOME;
-  } else {
-    autoCategory = categorizeDescription(description);
-  }
+  const autoCategory = pickCategory(description, amount, CURRENT_USER_RULES);
   const formattedDate = formatTransactionDate(txn.processedDate || txn.date);
 
   const userName = getUserNameForAccount(account);
@@ -544,6 +559,8 @@ async function scrapeBank({
   ownerLabel = 'Mine',
   filterTxn = null,
   startDateOverride = null,
+  onFailure = () => {},
+  extraScraperOptions = {},
 }) {
   const rows = [];
 
@@ -561,6 +578,7 @@ async function scrapeBank({
       startDate,
       combineInstallments: false,
       showBrowser: true,
+      ...extraScraperOptions,
     };
 
     if (needsSmsPrompt) {
@@ -581,11 +599,14 @@ async function scrapeBank({
       console.error(
         `Scraping failed for ${label}: ${result.errorType} - ${result.errorMessage}`
       );
+      onFailure(`${result.errorType} - ${result.errorMessage}`);
       return rows;
     }
 
     for (const account of result.accounts || []) {
       for (const txn of account.txns || []) {
+        // Not final yet (Max even reports 0); it is synced once it is completed
+        if (txn.status === 'pending') continue;
         if (typeof filterTxn === 'function') {
           const keep = filterTxn({ account, txn });
           if (!keep) continue;
@@ -601,6 +622,7 @@ async function scrapeBank({
     );
   } catch (err) {
     console.error(`Error scraping ${label}:`, err.message || err);
+    onFailure(err.message || String(err));
   }
 
   return rows;
@@ -617,425 +639,426 @@ async function clickByText(page, text, timeoutMs = 45000) {
   await handles[0].click();
 }
 
-async function scrapeLeumiCardUI({ username, password, monthsBack = 12, last4, headless = false }) {
-  const browser = await puppeteer.launch({
-    headless: !!headless,
-    defaultViewport: null,
-  });
-  const page = await browser.newPage();
+const LEUMI_ACCOUNT_PAGE_SELECTOR = 'div.main-content, a[title="דלג לחשבון"]';
+const LEUMI_ACCOUNT_URL_RE = /ebanking\/SO\/SPA\.aspx/i;
+const LEUMI_STUCK_MS = 20000;
 
+/**
+ * After a successful login Leumi sometimes stays on its loading animation forever.
+ * The session is already valid at that point, so reload the page once instead of
+ * logging in again.
+ */
+async function waitForLeumiAccountPage(page, { stuckMs = LEUMI_STUCK_MS, timeoutMs = 60000 } = {}) {
   try {
-    // Login (based on israeli-bank-scrapers Leumi flow)
-    await page.goto('https://www.leumi.co.il/he', { waitUntil: 'networkidle2' });
-    await page.waitForSelector('.enter_account', { timeout: 60000 });
-    const loginUrl = await page.$eval('.enter_account', (el) => el.href);
-    await page.goto(loginUrl, { waitUntil: 'networkidle2' });
+    await page.waitForSelector(LEUMI_ACCOUNT_PAGE_SELECTOR, { timeout: stuckMs });
+    return;
+  } catch (err) {
+    if (err?.name !== 'TimeoutError') throw err;
+  }
+  console.warn('Leumi account page is stuck after login – reloading once...');
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+  await page.waitForSelector(LEUMI_ACCOUNT_PAGE_SELECTOR, { timeout: timeoutMs });
+}
 
-    // The Leumi login flow changes often. Sometimes you must click "כניסה"
-    // to reveal/continue the login screen, then submit again after filling fields.
-    await Promise.race([
-      page.waitForSelector('input[placeholder="שם משתמש"]', { timeout: 60000 }),
-      (async () => {
-        // best-effort: if there's a "כניסה" button/link shown first, click it
-        try {
-          await clickByText(page, 'כניסה', 15000);
-        } catch {
-          // ignore
-        }
-      })(),
-    ]);
+/** Same single reload for the login that israeli-bank-scrapers performs by itself. */
+async function prepareLeumiScraperPage(page) {
+  let handled = false;
+  page.on('framenavigated', (frame) => {
+    if (handled || frame !== page.mainFrame() || !LEUMI_ACCOUNT_URL_RE.test(frame.url())) return;
+    handled = true;
+    // The library has its own timeouts and reports the failure if this does not help
+    waitForLeumiAccountPage(page).catch(() => {});
+  });
+}
 
-    await page.waitForSelector('input[placeholder="שם משתמש"]', { timeout: 60000 });
-    await page.click('input[placeholder="שם משתמש"]', { clickCount: 3 });
-    await page.type('input[placeholder="שם משתמש"]', username, { delay: 10 });
-    await page.click('input[placeholder="סיסמה"]', { clickCount: 3 });
-    await page.type('input[placeholder="סיסמה"]', password, { delay: 10 });
+async function loginToLeumi(page, { username, password }) {
+  // Login (based on israeli-bank-scrapers Leumi flow)
+  await page.goto('https://www.leumi.co.il/he', { waitUntil: 'networkidle2' });
+  await page.waitForSelector('.enter_account', { timeout: 60000 });
+  const loginUrl = await page.$eval('.enter_account', (el) => el.href);
+  await page.goto(loginUrl, { waitUntil: 'networkidle2' });
 
-    // Submit: prefer explicit "כניסה" button, fallback to type=submit
-    const submitted = await page.evaluate(() => {
-      const buttons = Array.from(document.querySelectorAll('button, [role="button"], a'));
-      const loginBtn = buttons.find((b) => (b.textContent || '').trim() === 'כניסה');
-      if (loginBtn) {
-        (loginBtn).click();
+  // The login flow changes often. Only if the form is not shown, click "כניסה" to reveal
+  // it. Never do this while typing: the same text is on the submit button.
+  const usernameSelector = 'input[placeholder="שם משתמש"]';
+  try {
+    await page.waitForSelector(usernameSelector, { timeout: 15000 });
+  } catch {
+    await clickByText(page, 'כניסה', 15000);
+    await page.waitForSelector(usernameSelector, { timeout: 60000 });
+  }
+  await page.click('input[placeholder="שם משתמש"]', { clickCount: 3 });
+  await page.type('input[placeholder="שם משתמש"]', username, { delay: 10 });
+  await page.click('input[placeholder="סיסמה"]', { clickCount: 3 });
+  await page.type('input[placeholder="סיסמה"]', password, { delay: 10 });
+
+  // Submit: prefer explicit "כניסה" button, fallback to type=submit
+  const submitted = await page.evaluate(() => {
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a'));
+    const loginBtn = buttons.find((b) => (b.textContent || '').trim() === 'כניסה');
+    if (loginBtn) {
+      (loginBtn).click();
+      return true;
+    }
+    const submit = document.querySelector("button[type='submit']");
+    if (submit) {
+      submit.click();
+      return true;
+    }
+    return false;
+  });
+
+  if (!submitted) {
+    // last resort attempt
+    await clickByText(page, 'כניסה', 20000);
+  }
+
+  // Reaching the account URL means the credentials were accepted. Poll the URL from
+  // outside the page, because the login redirects destroy in-page waits.
+  const deadline = Date.now() + 60000;
+  while (!LEUMI_ACCOUNT_URL_RE.test(page.url())) {
+    if (Date.now() > deadline) throw new Error('Leumi login did not reach the account page');
+    // eslint-disable-next-line no-await-in-loop
+    await delay(250);
+  }
+  await waitForLeumiAccountPage(page);
+}
+
+const LEUMI_CARDS_HASH = '#/ts/CardsWorld';
+const LEUMI_CARD_TILE_SELECTOR = 'article.credit-card-item';
+
+/** True when both the highlighted tile and the title above the tables show this card. */
+function isLeumiCardSelected(page, last4) {
+  return page.evaluate(
+    (digits, tileSelector) => {
+      const hasDigits = (el) =>
+        new RegExp(`(^|\\D)${digits}(\\D|$)`).test(el?.innerText || '');
+      const activeTiles = Array.from(document.querySelectorAll(`${tileSelector}.active`));
+      const titles = Array.from(document.querySelectorAll('section.main_container h4'));
+      return activeTiles.length === 1 && hasDigits(activeTiles[0]) && titles.some(hasDigits);
+    },
+    last4,
+    LEUMI_CARD_TILE_SELECTOR,
+  );
+}
+
+/** Never read (or keep) rows unless the page is still showing the requested card. */
+async function assertLeumiCardSelected(page, last4) {
+  if (!(await isLeumiCardSelected(page, last4))) {
+    throw new Error(`Leumi page is not showing card ${last4}; its rows were not used`);
+  }
+}
+
+/** Tables are removed and re-rendered on every change: wait until the rows stop changing. */
+async function waitForLeumiRowsToSettle(page, { quietMs = 2000, timeoutMs = 20000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let previous = null;
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    // eslint-disable-next-line no-await-in-loop
+    const current = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[role="row"], table tr'))
+        // Hidden rows include the live countdown of the idle-logout warning
+        .filter((row) => row.getBoundingClientRect().height > 0)
+        .map((row) => row.textContent)
+        .join('\n'),
+    );
+    if (current !== previous) {
+      previous = current;
+      stableSince = Date.now();
+    } else if (Date.now() - stableSince >= quietMs) {
+      return;
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await delay(250);
+  }
+  throw new Error('Leumi card transactions did not finish loading');
+}
+
+/** Open the cards page and select a card. Returns false if the account has no such card. */
+async function selectLeumiCard(page, last4) {
+  if (!page.url().includes(LEUMI_CARDS_HASH)) {
+    await page.evaluate((hash) => {
+      window.location.hash = hash;
+    }, LEUMI_CARDS_HASH);
+  }
+  await page.waitForSelector(LEUMI_CARD_TILE_SELECTOR, { timeout: 45000 });
+
+  const clickTile = () =>
+    page.evaluate(
+      (digits, tileSelector) => {
+        const tile = Array.from(document.querySelectorAll(tileSelector)).find((el) =>
+          new RegExp(`(^|\\D)${digits}(\\D|$)`).test(el.innerText || ''),
+        );
+        if (!tile) return false;
+        if (!tile.classList.contains('active')) tile.click();
+        return true;
+      },
+      last4,
+      LEUMI_CARD_TILE_SELECTOR,
+    );
+
+  // Tiles may render one after another
+  let clicked = await clickTile();
+  for (let i = 0; !clicked && i < 20; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await delay(500);
+    // eslint-disable-next-line no-await-in-loop
+    clicked = await clickTile();
+  }
+  if (!clicked) return false;
+
+  for (let i = 0; i < 60; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    if (await isLeumiCardSelected(page, last4)) break;
+    // eslint-disable-next-line no-await-in-loop
+    await delay(250);
+  }
+  await assertLeumiCardSelected(page, last4);
+  await waitForLeumiRowsToSettle(page);
+  return true;
+}
+
+/** Read the transaction tables as text, keyed by column title rather than position. */
+function readLeumiCardTables(page) {
+  return page.evaluate(() => {
+    const text = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const monthRe = /^[א-ת]+ 20\d{2}$/;
+    const selectedMonth =
+      Array.from(document.querySelectorAll('.ts-dropdown'))
+        .map(text)
+        .find((t) => monthRe.test(t)) || null;
+
+    const tables = Array.from(document.querySelectorAll('[role="table"]'))
+      .filter((table) => table.getBoundingClientRect().height > 0)
+      .map((table) => {
+        const headers = Array.from(table.querySelectorAll('th, [role="columnheader"]')).map(text);
+        const rows = Array.from(table.querySelectorAll('[role="row"]'))
+          .map((row) =>
+            Array.from(row.querySelectorAll('td, [role="cell"], [role="gridcell"]')).map(text),
+          )
+          .filter((cells) => cells.length);
+        return { label: table.getAttribute('aria-label') || '', headers, rows };
+      });
+    return { selectedMonth, tables };
+  });
+}
+
+const LEUMI_COLUMNS = {
+  DATE: 'תאריך העסקה',
+  MERCHANT: 'שם בית העסק',
+  DETAILS: 'פרטים',
+  CHARGE: 'סכום חיוב', // always ILS; "סכום העסקה" may be foreign or the full installments price
+};
+
+function parseLeumiDate(raw) {
+  const m = String(raw || '').match(/^(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})$/);
+  if (!m) return null;
+  const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+  const date = new Date(year, Number(m[2]) - 1, Number(m[1]));
+  return date.getDate() === Number(m[1]) ? date : null;
+}
+
+/** A charge in ILS as a number, or null if it is missing or in another currency. */
+function parseLeumiCharge(raw) {
+  const value = String(raw || '').replace(/[\u200e\u200f\u202a-\u202e₪,\s]/g, '').replace(/−/g, '-');
+  if (!/^(-?\d+(\.\d+)?|\d+(\.\d+)?-)$/.test(value)) return null;
+  return value.endsWith('-') ? -Number(value.slice(0, -1)) : Number(value);
+}
+
+/**
+ * Turn the card tables into transactions in the shape of israeli-bank-scrapers.
+ * - Pending tables have no charge column yet; they are skipped until charged.
+ * - "לידיעה בלבד" rows were already debited from the bank account (immediateCharge).
+ */
+function parseLeumiCardTables({ tables }) {
+  const txns = [];
+  let pending = 0;
+  let skipped = 0;
+
+  for (const { label, headers, rows } of tables) {
+    const col = (name) => headers.indexOf(name);
+    if (col(LEUMI_COLUMNS.DATE) === -1 || col(LEUMI_COLUMNS.MERCHANT) === -1) {
+      if (rows.length) throw new Error(`Unknown Leumi card table: ${label || headers.join(', ')}`);
+      continue;
+    }
+    if (col(LEUMI_COLUMNS.CHARGE) === -1) {
+      pending += rows.length;
+      continue;
+    }
+
+    for (const cells of rows) {
+      const purchaseDate = parseLeumiDate(cells[col(LEUMI_COLUMNS.DATE)]);
+      const charge = parseLeumiCharge(cells[col(LEUMI_COLUMNS.CHARGE)]);
+      const description = cells[col(LEUMI_COLUMNS.MERCHANT)];
+      if (cells.length !== headers.length || !purchaseDate || charge == null || !description) {
+        skipped += 1;
+        continue;
+      }
+      if (charge === 0) continue; // cancelled or waived, no money moved
+
+      const m = (cells[col(LEUMI_COLUMNS.DETAILS)] || '').match(
+        /תשלום\s*-?\s*(\d+)\s*מ\s*-?\s*(\d+)/,
+      );
+      const installments = m ? { number: Number(m[1]), total: Number(m[2]) } : undefined;
+      // Every payment is listed with the purchase date; place it in its own month
+      const date = format(
+        installments ? addMonths(purchaseDate, installments.number - 1) : purchaseDate,
+        'yyyy-MM-dd',
+      );
+      txns.push({
+        date,
+        processedDate: date,
+        purchaseDate: format(purchaseDate, 'yyyy-MM-dd'),
+        description,
+        // Same sign convention as israeli-bank-scrapers: expense < 0, refund > 0
+        chargedAmount: -charge,
+        originalAmount: -charge,
+        installments,
+        immediateCharge: label.includes('לידיעה בלבד'),
+      });
+    }
+  }
+  return { txns, pending, skipped };
+}
+
+/**
+ * Two identical purchases on one day are two real transactions. Give the second one
+ * (and so on) its own ID, so that de-duplication does not drop it.
+ */
+function numberRepeatedRows(rows) {
+  const counts = new Map();
+  return rows.map((row) => {
+    const id = row.Bank_Transaction_ID;
+    const count = (counts.get(id) || 0) + 1;
+    counts.set(id, count);
+    return count === 1 ? row : { ...row, Bank_Transaction_ID: `${id}|x${count}` };
+  });
+}
+
+/** The account shows card charges as "לאומי ויזה"; the card pages list the same money in detail. */
+function isLeumiCardDebit(txn) {
+  return /^לאומי\s*ויזה/.test(String(txn.description || '').trim());
+}
+
+/**
+ * Card debits of the account that no card data explains. A debit is explained by the
+ * immediate charges of one card and day, or by the monthly bill of one card.
+ */
+function findUnexplainedLeumiDebits(debits, cardTxns) {
+  const totals = new Map();
+  for (const t of cardTxns) {
+    const key = [t.last4, t.immediateCharge ? t.purchaseDate : t.billingMonth].join('|');
+    totals.set(key, (totals.get(key) || 0) + t.chargedAmount);
+  }
+  const available = Array.from(totals.values());
+  return debits.filter((debit) => {
+    const i = available.findIndex((total) => Math.abs(total - debit.chargedAmount) < 0.01);
+    if (i === -1) return true;
+    available.splice(i, 1);
+    return false;
+  });
+}
+
+/** The account shows the Max bill as "מקס איט פיננסים"; Max itself lists the same money in detail. */
+function isMaxCardDebit(txn) {
+  return /^מקס\s*איט/.test(String(txn.description || '').trim());
+}
+
+/** Max debits of the account that differ from the total of the Max rows charged that day. */
+function findUnexplainedMaxDebits(debits, maxRows) {
+  return debits.filter((debit) => {
+    const date = formatTransactionDate(debit.date);
+    const total = maxRows
+      .filter((row) => row.Date === date)
+      .reduce((sum, row) => sum + row.Amount, 0);
+    return Math.abs(total - debit.chargedAmount) >= 0.01;
+  });
+}
+
+/** Scrape one card. Expects `page` to be logged in to Leumi already. */
+async function scrapeLeumiCardOnPage(page, { last4, monthsBack = 12 }) {
+  if (!(await selectLeumiCard(page, last4))) {
+    return { found: false, txns: [] };
+  }
+
+  const parsed = [];
+
+  async function openMonthDropdown() {
+    // In the screenshots this is a dropdown that shows a month label like "אפריל 2026".
+    // We prefer clicking the visible month trigger (regex match), then fallback to combobox/select.
+    const clicked = await page.evaluate(() => {
+      const monthRe =
+        /(ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s+20\d{2}/;
+      const candidates = Array.from(
+        document.querySelectorAll(
+          '[role="combobox"], [aria-haspopup="listbox"], select, button, a, [role="button"]',
+        ),
+      );
+
+      for (const el of candidates) {
+        const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!raw) continue;
+        if (!monthRe.test(raw)) continue;
+        el.click();
         return true;
       }
-      const submit = document.querySelector("button[type='submit']");
-      if (submit) {
-        submit.click();
-        return true;
-      }
-      return false;
+
+      // Fallback: click the first combobox/select we can find
+      const any =
+        document.querySelector('[role="combobox"]') ||
+        document.querySelector('[aria-haspopup="listbox"]') ||
+        document.querySelector('select');
+      if (!any) return false;
+      (any).click();
+      return true;
     });
 
-    if (!submitted) {
-      // last resort attempt
-      await clickByText(page, 'כניסה', 20000);
-    }
-
-    // Wait for post-login SPA to load
-    await page.waitForSelector('div.main-content, a[title="דלג לחשבון"]', { timeout: 90000 });
-
-    // Navigate to cards area
-    await clickByText(page, 'כרטיסי אשראי');
-    await clickByText(page, 'הכרטיסים בחשבון שלי');
-
-    // Select the card from the carousel (must click the card tile itself)
-    await delay(1500);
-    const cardFound = await page.evaluate((digits) => {
-      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-      const clickables = Array.from(document.querySelectorAll('a, button, [role="button"]'));
-
-      // Prefer the card name link like "לאומי ויזה 5585"
-      const preferred = clickables.find((el) => {
-        const t = norm(el.innerText || el.textContent);
-        return t.includes('לאומי') && t.includes('ויזה') && t.includes(digits);
-      });
-      if (preferred) {
-        preferred.click();
-        return true;
-      }
-
-      // Fallback: any clickable that contains the last4 digits (shortest text wins)
-      const candidates = clickables
-        .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
-        .filter((x) => x.t && x.t.includes(digits))
-        .sort((a, b) => a.t.length - b.t.length);
-      if (!candidates.length) return false;
-      candidates[0].el.click();
-      return true;
-    }, last4);
-
-    if (!cardFound) {
-      return { found: false, txns: [] };
-    }
-
-    // Wait for the card page UI to update (table/tabs should appear)
-    await page.waitForFunction(
-      (digits) => {
-        const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
-        return txt.includes(digits) && (txt.includes('חיובים בשקלים') || txt.includes('תאריך העסקה'));
-      },
-      { timeout: 30000 },
-      last4,
-    );
-    await delay(1200);
-
-    const parsed = [];
-
-    function normalizeLeumiDateRawToIso(dateRaw) {
-      if (!dateRaw) return '';
-      const m = String(dateRaw)
-        .trim()
-        .match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$/);
-      if (!m) return String(dateRaw).trim();
-      const day = Number(m[1]);
-      const month = Number(m[2]);
-      const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
-      const jsDate = new Date(year, month - 1, day);
-      if (Number.isNaN(jsDate.getTime())) return String(dateRaw).trim();
-      return format(jsDate, 'yyyy-MM-dd');
-    }
-
-    const HEB_MONTHS = [
-      'ינואר',
-      'פברואר',
-      'מרץ',
-      'אפריל',
-      'מאי',
-      'יוני',
-      'יולי',
-      'אוגוסט',
-      'ספטמבר',
-      'אוקטובר',
-      'נובמבר',
-      'דצמבר',
-    ];
-
-    async function openMonthDropdown() {
-      // In the screenshots this is a dropdown that shows a month label like "אפריל 2026".
-      // We prefer clicking the visible month trigger (regex match), then fallback to combobox/select.
-      const clicked = await page.evaluate(() => {
-        const monthRe =
-          /(ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s+20\d{2}/;
-        const candidates = Array.from(
-          document.querySelectorAll(
-            '[role="combobox"], [aria-haspopup="listbox"], select, button, a, [role="button"]',
-          ),
-        );
-
-        for (const el of candidates) {
-          const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-          if (!raw) continue;
-          if (!monthRe.test(raw)) continue;
-          el.click();
-          return true;
-        }
-
-        // Fallback: click the first combobox/select we can find
-        const any =
-          document.querySelector('[role="combobox"]') ||
-          document.querySelector('[aria-haspopup="listbox"]') ||
-          document.querySelector('select');
-        if (!any) return false;
-        (any).click();
-        return true;
-      });
-
-      if (!clicked) {
-        try {
-          const debug = await page.evaluate(() => {
-            const els = Array.from(
-              document.querySelectorAll(
-                '[role], [aria-haspopup], select, button, a, [class*="select"], [class*="dropdown"]',
-              ),
-            ).slice(0, 120);
-            return els.map((el) => {
-              const role = el.getAttribute('role') || '';
-              const hasPopup = el.getAttribute('aria-haspopup') || '';
-              const cls = (el.getAttribute('class') || '').split(/\s+/).slice(0, 6).join(' ');
-              const txt = ((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
-              return { role, hasPopup, cls, txt };
-            });
-          });
-          console.log(`[Leumi ${last4}] Month dropdown debug candidates:`, debug.slice(0, 30));
-        } catch {
-          // ignore
-        }
-        await page.screenshot({
-          path: path.resolve(__dirname, `leumi-${last4}-month-trigger-missing.png`),
-          fullPage: true,
-        });
-        throw new Error('Could not locate month dropdown trigger.');
-      }
-    }
-
-    async function selectMonthByLabel(monthLabel) {
-      console.log(`[Leumi ${last4}] Selecting month: ${monthLabel}`);
-      // open dropdown and select the option
-      await openMonthDropdown();
-      let optionClicked = false;
+    if (!clicked) {
       try {
-        // Prefer clicking inside the opened month menu (not the trigger)
-        optionClicked = await page.evaluate((lbl) => {
-          const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-          const monthRe =
-            /(ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s+20\d{2}/;
-
-          const nodes = Array.from(document.querySelectorAll('body *'))
-            .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
-            .filter((x) => x.t && monthRe.test(x.t) && x.t.length <= 30);
-
-          // Find a parent container that contains many month options (opened dropdown list)
-          const parentCount = new Map();
-          for (const n of nodes) {
-            const p = n.el.parentElement;
-            if (!p) continue;
-            parentCount.set(p, (parentCount.get(p) || 0) + 1);
-          }
-          const bestParent = Array.from(parentCount.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
-
-          const scope = bestParent ? Array.from(bestParent.querySelectorAll('*')) : Array.from(document.querySelectorAll('body *'));
-          const candidates = scope
-            .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
-            .filter((x) => x.t && x.t === lbl);
-          const opt = candidates[0]?.el || null;
-          if (!opt) return false;
-          opt.click();
-          return true;
-        }, monthLabel);
+        const debug = await page.evaluate(() => {
+          const els = Array.from(
+            document.querySelectorAll(
+              '[role], [aria-haspopup], select, button, a, [class*="select"], [class*="dropdown"]',
+            ),
+          ).slice(0, 120);
+          return els.map((el) => {
+            const role = el.getAttribute('role') || '';
+            const hasPopup = el.getAttribute('aria-haspopup') || '';
+            const cls = (el.getAttribute('class') || '').split(/\s+/).slice(0, 6).join(' ');
+            const txt = ((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+            return { role, hasPopup, cls, txt };
+          });
+        });
+        console.log(`[Leumi ${last4}] Month dropdown debug candidates:`, debug.slice(0, 30));
       } catch {
         // ignore
       }
-
-      if (!optionClicked) {
-        // fallback: generic text click (works for some layouts)
-        await clickByText(page, monthLabel, 20000);
-      }
-      // best-effort: ensure UI reflects the chosen month
-      try {
-        await page.waitForFunction(
-          (lbl) => (document.body?.innerText || '').replace(/\s+/g, ' ').includes(lbl),
-          { timeout: 15000 },
-          monthLabel,
-        );
-      } catch {
-        // ignore (some UIs don't echo the selected label in body text)
-      }
-    }
-
-    async function extractTableRowsForSelectedMonth() {
-      // Extract rows from the table shown in screenshot 3.
-      // Map columns by headers:
-      // "תאריך העסקה" -> Date
-      // "שם בית העסק" -> Description
-      // "סכום חיוב" -> Amount
-      return await page.evaluate(() => {
-        const headerNames = {
-          date: 'תאריך העסקה',
-          desc: 'שם בית העסק',
-          amount: 'סכום חיוב',
-        };
-
-        function findTable() {
-          const tables = Array.from(document.querySelectorAll('table'));
-          for (const table of tables) {
-            const ths = Array.from(table.querySelectorAll('th')).map((th) =>
-              (th.textContent || '').trim(),
-            );
-            if (ths.includes(headerNames.date) && ths.includes(headerNames.desc) && ths.includes(headerNames.amount)) {
-              return table;
-            }
-          }
-          return null;
-        }
-
-        const table = findTable();
-        if (table) {
-          const ths = Array.from(table.querySelectorAll('th')).map((th) =>
-            (th.textContent || '').trim(),
-          );
-          const dateIdx = ths.indexOf(headerNames.date);
-          const descIdx = ths.indexOf(headerNames.desc);
-          const amountIdx = ths.indexOf(headerNames.amount);
-          if (dateIdx !== -1 && descIdx !== -1 && amountIdx !== -1) {
-            const out = [];
-            const trs = Array.from(table.querySelectorAll('tbody tr'));
-            for (const tr of trs) {
-              const tds = Array.from(tr.querySelectorAll('td')).map((td) => (td.textContent || '').trim());
-              if (!tds.length) continue;
-              const dateRaw = tds[dateIdx] || '';
-              const description = tds[descIdx] || '';
-              const amountRaw = tds[amountIdx] || '';
-              if (!dateRaw || !description || !amountRaw) continue;
-              out.push({ dateRaw, description, amountRaw });
-            }
-            if (out.length) return out;
-          }
-        }
-
-        // Fallback #1: div-based grid (rows with role="row")
-        const out = [];
-        const rowEls = Array.from(document.querySelectorAll('[role="row"]')).slice(0, 1200);
-        for (const rowEl of rowEls) {
-          const raw = (rowEl.innerText || rowEl.textContent || '').replace(/\s+/g, ' ').trim();
-          if (!raw) continue;
-          const dateMatch = raw.match(/(\d{1,2}\.\d{1,2}\.\d{2,4})/);
-          if (!dateMatch) continue;
-          const dateRaw = dateMatch[1];
-          const afterDate = raw.slice(dateMatch.index + dateMatch[0].length);
-          const amountMatch = afterDate.match(/([-−]?\s?\d[\d,]*\.\d{2}[-−]?)/);
-          if (!amountMatch) continue;
-          const amountRaw = amountMatch[1];
-          let description = raw
-            .replace(dateMatch[0], '')
-            .replace(amountRaw, '')
-            .replace(/₪/g, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-          if (!description || description.length < 2) continue;
-          out.push({ dateRaw, description, amountRaw });
-        }
-        if (out.length) return out.slice(0, 900);
-
-        // Fallback #2: parse full page text (last resort)
-        const textLines = (document.body?.innerText || '')
-          .split('\n')
-          .map((l) => l.trim())
-          .filter(Boolean);
-        const dateRe = /(\d{1,2}\.\d{1,2}\.\d{2,4})/;
-        const amountRe = /([-−]?\s?\d[\d,]*\.\d{2}[-−]?)/;
-        const out2 = [];
-        for (const line of textLines) {
-          const dm = line.match(dateRe);
-          if (!dm) continue;
-          const afterDate = line.slice(dm.index + dm[0].length);
-          const am = afterDate.match(amountRe);
-          if (!am) continue;
-          const dateRaw = dm[1];
-          const amountRaw = am[1];
-          const description = line
-            .replace(dateRe, '')
-            .replace(amountRaw, '')
-            .replace(/₪/g, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-          if (!description || description.length < 2) continue;
-          out2.push({ dateRaw, description, amountRaw });
-        }
-        return out2.slice(0, 900);
+      await page.screenshot({
+        path: path.resolve(__dirname, `leumi-${last4}-month-trigger-missing.png`),
+        fullPage: true,
       });
+      throw new Error('Could not locate month dropdown trigger.');
     }
+  }
 
-    async function autoScrollForMoreRows() {
-      // Many Leumi tables lazy-load rows on scroll. We scroll the main window and any
-      // overflow containers to encourage loading.
-      for (let i = 0; i < 12; i += 1) {
-        // eslint-disable-next-line no-await-in-loop
-        await page.evaluate(() => {
-          const byScrollHeight = (el) => {
-            try {
-              const before = el.scrollTop;
-              el.scrollTop = el.scrollHeight;
-              return el.scrollTop !== before;
-            } catch {
-              return false;
-            }
-          };
-
-          window.scrollBy(0, window.innerHeight * 0.9);
-
-          const candidates = Array.from(document.querySelectorAll('div, section'))
-            .filter((el) => {
-              const st = getComputedStyle(el);
-              const canScroll =
-                (st.overflowY === 'auto' || st.overflowY === 'scroll') &&
-                el.scrollHeight > el.clientHeight + 50;
-              if (!canScroll) return false;
-              const t = (el.innerText || '').replace(/\s+/g, ' ');
-              return t.includes('תאריך') && t.includes('סכום');
-            })
-            .slice(0, 6);
-          for (const el of candidates) byScrollHeight(el);
-        });
-        // eslint-disable-next-line no-await-in-loop
-        await delay(600);
-      }
-    }
-
-    async function getRecentMonthLabels() {
-      // Try native <select> first (fast), otherwise open dropdown and read role="option" labels.
-      const fromSelect = await page.evaluate(() => {
-        const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-        const selects = Array.from(document.querySelectorAll('select'));
-        let best = null;
-        for (const sel of selects) {
-          const opts = Array.from(sel.querySelectorAll('option'))
-            .map((o) => norm(o.textContent))
-            .filter(Boolean);
-          // Heuristic: month list includes a year and Hebrew text, and has enough options
-          if (opts.length >= 6 && opts.some((t) => /20\d{2}/.test(t))) {
-            best = opts;
-            break;
-          }
-        }
-        return best;
-      });
-
-      if (Array.isArray(fromSelect) && fromSelect.length) return fromSelect;
-
-      // Custom dropdown: open and read options by text pattern
-      await openMonthDropdown();
-      await delay(400);
-      const fromOptions = await page.evaluate(() => {
+  async function selectMonthByLabel(monthLabel) {
+    console.log(`[Leumi ${last4}] Selecting month: ${monthLabel}`);
+    // open dropdown and select the option
+    await openMonthDropdown();
+    let optionClicked = false;
+    try {
+      // Prefer clicking inside the opened month menu (not the trigger)
+      optionClicked = await page.evaluate((lbl) => {
         const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
         const monthRe =
           /(ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s+20\d{2}/;
+
         const nodes = Array.from(document.querySelectorAll('body *'))
           .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
           .filter((x) => x.t && monthRe.test(x.t) && x.t.length <= 30);
 
-        if (!nodes.length) return null;
-
+        // Find a parent container that contains many month options (opened dropdown list)
         const parentCount = new Map();
         for (const n of nodes) {
           const p = n.el.parentElement;
@@ -1043,120 +1066,251 @@ async function scrapeLeumiCardUI({ username, password, monthsBack = 12, last4, h
           parentCount.set(p, (parentCount.get(p) || 0) + 1);
         }
         const bestParent = Array.from(parentCount.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+
         const scope = bestParent ? Array.from(bestParent.querySelectorAll('*')) : Array.from(document.querySelectorAll('body *'));
-        const texts = scope
-          .map((el) => norm(el.innerText || el.textContent))
-          .filter((t) => t && monthRe.test(t) && t.length <= 30);
-        const unique = [];
-        const seen = new Set();
-        for (const t of texts) {
-          if (seen.has(t)) continue;
-          seen.add(t);
-          unique.push(t);
-        }
-        return unique.length ? unique : null;
-      });
-      return fromOptions || [];
+        const candidates = scope
+          .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
+          .filter((x) => x.t && x.t === lbl);
+        const opt = candidates[0]?.el || null;
+        if (!opt) return false;
+        opt.click();
+        return true;
+      }, monthLabel);
+    } catch {
+      // ignore
     }
 
-    function parseExpectedMonthFromLabel(label) {
-      const yearMatch = String(label).match(/(20\d{2})/);
-      const year = yearMatch ? Number(yearMatch[1]) : null;
-      const monthIndex = HEB_MONTHS.findIndex((m) => String(label).includes(m));
-      return { year, monthIndex: monthIndex === -1 ? null : monthIndex };
+    if (!optionClicked) {
+      // fallback: generic text click (works for some layouts)
+      await clickByText(page, monthLabel, 20000);
     }
-
-    async function fetchMonthByLabel(label) {
-      await selectMonthByLabel(label);
-
-      // wait for table to update
-      await delay(2000);
-
-      await autoScrollForMoreRows();
-
-      const rows = await extractTableRowsForSelectedMonth();
-      const expected = parseExpectedMonthFromLabel(label);
-      const inMonthCount = rows.filter((r) => {
-        const m = String(r.dateRaw || '').match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$/);
-        if (!m) return false;
-        const mm = Number(m[2]) - 1;
-        const yy = Number(m[3].length === 2 ? `20${m[3]}` : m[3]);
-        if (expected.year == null || expected.monthIndex == null) return false;
-        return yy === expected.year && mm === expected.monthIndex;
-      }).length;
-
-      const sample = rows.slice(0, 2).map((r) => `${r.dateRaw} | ${String(r.amountRaw || '').trim()}`).join(' ; ');
-      console.log(
-        `[Leumi ${last4}] Extracted ${rows.length} rows for ${label} (in-month: ${inMonthCount}) ${sample ? `| sample: ${sample}` : ''}`,
+    // best-effort: ensure UI reflects the chosen month
+    try {
+      await page.waitForFunction(
+        (lbl) => (document.body?.innerText || '').replace(/\s+/g, ' ').includes(lbl),
+        { timeout: 15000 },
+        monthLabel,
       );
-
-      if (rows.length && expected.year != null && expected.monthIndex != null && inMonthCount === 0) {
-        console.log(`[Leumi ${last4}] WARNING: Month switch may have failed for ${label}`);
-      }
-
-      for (const t of rows) {
-        parsed.push({
-          date: t.dateRaw,
-          processedDate: normalizeLeumiDateRawToIso(t.dateRaw),
-          description: t.description,
-          chargedAmount: t.amountRaw,
-          originalAmount: t.amountRaw,
-        });
-      }
+    } catch {
+      // ignore (some UIs don't echo the selected label in body text)
     }
+  }
 
-    const monthLabels = (await getRecentMonthLabels()).slice(0, monthsBack);
-    if (!monthLabels.length) {
-      await page.screenshot({
-        path: path.resolve(__dirname, `leumi-${last4}-month-options-missing.png`),
-        fullPage: true,
-      });
-      throw new Error('Could not read month options from dropdown.');
-    }
-
-    console.log(`[Leumi ${last4}] Month options (first ${monthsBack}):`, monthLabels);
-
-    for (const label of monthLabels) {
+  async function autoScrollForMoreRows() {
+    // Many Leumi tables lazy-load rows on scroll. We scroll the main window and any
+    // overflow containers to encourage loading.
+    for (let i = 0; i < 12; i += 1) {
       // eslint-disable-next-line no-await-in-loop
-      await fetchMonthByLabel(label);
-    }
+      await page.evaluate(() => {
+        const byScrollHeight = (el) => {
+          try {
+            const before = el.scrollTop;
+            el.scrollTop = el.scrollHeight;
+            return el.scrollTop !== before;
+          } catch {
+            return false;
+          }
+        };
 
-    if (!parsed.length) {
-      await page.screenshot({
-        path: path.resolve(__dirname, `leumi-${last4}-debug.png`),
-        fullPage: true,
+        window.scrollBy(0, window.innerHeight * 0.9);
+
+        const candidates = Array.from(document.querySelectorAll('div, section'))
+          .filter((el) => {
+            const st = getComputedStyle(el);
+            const canScroll =
+              (st.overflowY === 'auto' || st.overflowY === 'scroll') &&
+              el.scrollHeight > el.clientHeight + 50;
+            if (!canScroll) return false;
+            const t = (el.innerText || '').replace(/\s+/g, ' ');
+            return t.includes('תאריך') && t.includes('סכום');
+          })
+          .slice(0, 6);
+        for (const el of candidates) byScrollHeight(el);
       });
+      // eslint-disable-next-line no-await-in-loop
+      await delay(600);
+    }
+  }
+
+  async function getRecentMonthLabels() {
+    // Try native <select> first (fast), otherwise open dropdown and read role="option" labels.
+    const fromSelect = await page.evaluate(() => {
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const selects = Array.from(document.querySelectorAll('select'));
+      let best = null;
+      for (const sel of selects) {
+        const opts = Array.from(sel.querySelectorAll('option'))
+          .map((o) => norm(o.textContent))
+          .filter(Boolean);
+        // Heuristic: month list includes a year and Hebrew text, and has enough options
+        if (opts.length >= 6 && opts.some((t) => /20\d{2}/.test(t))) {
+          best = opts;
+          break;
+        }
+      }
+      return best;
+    });
+
+    if (Array.isArray(fromSelect) && fromSelect.length) return fromSelect;
+
+    // Custom dropdown: open and read options by text pattern
+    await openMonthDropdown();
+    await delay(400);
+    const fromOptions = await page.evaluate(() => {
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const monthRe =
+        /(ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s+20\d{2}/;
+      const nodes = Array.from(document.querySelectorAll('body *'))
+        .map((el) => ({ el, t: norm(el.innerText || el.textContent) }))
+        .filter((x) => x.t && monthRe.test(x.t) && x.t.length <= 30);
+
+      if (!nodes.length) return null;
+
+      const parentCount = new Map();
+      for (const n of nodes) {
+        const p = n.el.parentElement;
+        if (!p) continue;
+        parentCount.set(p, (parentCount.get(p) || 0) + 1);
+      }
+      const bestParent = Array.from(parentCount.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+      const scope = bestParent ? Array.from(bestParent.querySelectorAll('*')) : Array.from(document.querySelectorAll('body *'));
+      const texts = scope
+        .map((el) => norm(el.innerText || el.textContent))
+        .filter((t) => t && monthRe.test(t) && t.length <= 30);
+      const unique = [];
+      const seen = new Set();
+      for (const t of texts) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        unique.push(t);
+      }
+      return unique.length ? unique : null;
+    });
+    return fromOptions || [];
+  }
+
+  async function fetchMonthByLabel(label) {
+    await selectMonthByLabel(label);
+
+    // wait for table to update
+    await delay(2000);
+
+    await autoScrollForMoreRows();
+    await waitForLeumiRowsToSettle(page);
+
+    await assertLeumiCardSelected(page, last4);
+    const tables = await readLeumiCardTables(page);
+    await assertLeumiCardSelected(page, last4);
+    if (tables.selectedMonth !== label) {
+      throw new Error(`Leumi card page did not switch to ${label}`);
     }
 
-    return { found: true, txns: parsed };
+    const { txns, pending, skipped } = parseLeumiCardTables(tables);
+    const immediate = txns.filter((t) => t.immediateCharge).length;
+    console.log(
+      `[Leumi ${last4}] ${label}: ${txns.length} charged (${immediate} immediate), ${pending} pending skipped`,
+    );
+    if (skipped) {
+      console.warn(`[Leumi ${last4}] WARNING: ${skipped} rows in ${label} could not be read`);
+    }
+    parsed.push(...txns.map((t) => ({ ...t, billingMonth: label })));
+  }
+
+  const monthLabels = (await getRecentMonthLabels()).slice(0, monthsBack);
+  if (!monthLabels.length) {
+    await page.screenshot({
+      path: path.resolve(__dirname, `leumi-${last4}-month-options-missing.png`),
+      fullPage: true,
+    });
+    throw new Error('Could not read month options from dropdown.');
+  }
+
+  console.log(`[Leumi ${last4}] Month options (first ${monthsBack}):`, monthLabels);
+
+  for (const label of monthLabels) {
+    // eslint-disable-next-line no-await-in-loop
+    await fetchMonthByLabel(label);
+  }
+
+  if (!parsed.length) {
+    await page.screenshot({
+      path: path.resolve(__dirname, `leumi-${last4}-debug.png`),
+      fullPage: true,
+    });
+  }
+
+  return { found: true, txns: parsed };
+}
+
+/**
+ * Scrape several Leumi cards with a single login.
+ * Returns one result per card: { last4, found, txns, error }. A failure in one card
+ * does not stop the others; a failed login is reported for all of them.
+ */
+async function scrapeLeumiCardsUI({ username, password, cards, monthsBack = 12, headless = false }) {
+  const browser = await puppeteer.launch({
+    headless: !!headless,
+    defaultViewport: null,
+  });
+
+  try {
+    const page = await browser.newPage();
+    try {
+      await loginToLeumi(page, { username, password });
+    } catch (error) {
+      return cards.map((last4) => ({ last4, found: false, txns: [], error }));
+    }
+
+    const results = [];
+    for (const last4 of cards) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const result = await scrapeLeumiCardOnPage(page, { last4, monthsBack });
+        results.push({ last4, ...result });
+      } catch (error) {
+        results.push({ last4, found: false, txns: [], error });
+      }
+    }
+    return results;
   } finally {
-    // leave browser open only if debugging is needed
     await browser.close();
   }
 }
 
-async function scrapeLeumiCard5544({ username, password, monthsBack = 12, headless = false }) {
-  return scrapeLeumiCardUI({ username, password, monthsBack, last4: '5544', headless });
-}
-
-async function scrapeLeumiCard5585({ username, password, monthsBack = 12, headless = false }) {
-  return scrapeLeumiCardUI({ username, password, monthsBack, last4: '5585', headless });
-}
-
 let CURRENT_USER_RULES = [];
 
-function applyUserRules(description) {
-  if (!CURRENT_USER_RULES.length) return null;
-  const text = normalizeDescriptionForRules(description).toLowerCase();
+/** Merchant text for comparing with rules: no quotes, punctuation, amounts or "(2/3)". */
+function normalizeRuleText(text) {
+  return normalizeDescriptionForRules(String(text || '').replace(/\(\d+\/\d+\)\s*$/, ''))
+    .toLowerCase()
+    .replace(/["'״׳]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/** Category of the best rule: an exact merchant, else the longest whole-word match. */
+function matchUserRule(description, rules) {
+  const text = normalizeRuleText(description);
   if (!text) return null;
-  for (const rule of CURRENT_USER_RULES) {
-    const pat = normalizeDescriptionForRules(rule.pattern || '').toLowerCase();
-    if (!pat) continue;
-    if (text.includes(pat)) {
-      return rule.category || null;
+  let best = null;
+  let bestLength = 0;
+  for (const rule of rules) {
+    const pattern = normalizeRuleText(rule.pattern);
+    if (!pattern) continue;
+    if (pattern === text) return rule.category || null;
+    if (pattern.length > bestLength && ` ${text} `.includes(` ${pattern} `)) {
+      best = rule.category || null;
+      bestLength = pattern.length;
     }
   }
-  return null;
+  return best;
+}
+
+/** Money in is income. Money out follows the user's rules, then the built-in keywords. */
+function pickCategory(description, amount, rules) {
+  if (amount > 0) return CATEGORY_LABELS.INCOME;
+  const expenseRules = rules.filter((rule) => rule.category !== CATEGORY_LABELS.INCOME);
+  return matchUserRule(description, expenseRules) || categorizeDescription(description);
 }
 
 function parseDaysArg() {
@@ -1169,7 +1323,9 @@ function parseDaysArg() {
 async function runSync(options = {}) {
   const { clearFirst = false, daysBack = null, headless = false } = options;
 
-  const syncMonthsBack = daysBack != null && daysBack <= 31 ? 1 : 12;
+  // Two months even in a short sync: pending rows are skipped, and a purchase made just
+  // before the billing date may be charged only after the next month has opened.
+  const syncMonthsBack = daysBack != null && daysBack <= 31 ? 2 : 12;
   const bankStartDate =
     daysBack != null && daysBack <= 31
       ? (() => {
@@ -1218,40 +1374,64 @@ async function runSync(options = {}) {
   const allNewRows = [];
   let cardRowsCount = 0;
   let bankRowsCount = 0;
+  // Max filters by purchase date but charges up to about a month later
+  const maxStartDate = bankStartDate ? new Date(Date.now() - 60 * 24 * 60 * 60 * 1000) : null;
+  const leumiCardTxns = [];
+  const leumiCardDebits = [];
+  const maxCardDebits = [];
+  const allMaxRows = [];
+  const maxConfigured = Boolean(
+    (MAX_USERNAME && MAX_PASSWORD) || (MAX_WIFE_USERNAME && MAX_WIFE_PASSWORD),
+  );
+
+  // Track every source so a failed login is reported instead of looking like "0 new"
+  let attempted = 0;
+  const failures = [];
+  const startSource = (source) => {
+    attempted += 1;
+    return (reason) => failures.push({ source, reason });
+  };
 
   // Leumi cards (via Leumi website UI)
   if (LEUMI_USERNAME && LEUMI_PASSWORD) {
-    for (const last4 of ['5585', '5544']) {
-      try {
-        console.log(`Scraping Leumi card ${last4} (UI) for last ${syncMonthsBack} month(s)...`);
-        const cardResult =
-          last4 === '5585'
-            ? await scrapeLeumiCard5585({
-                username: LEUMI_USERNAME,
-                password: LEUMI_PASSWORD,
-                monthsBack: syncMonthsBack,
-                headless,
-              })
-            : await scrapeLeumiCard5544({
-                username: LEUMI_USERNAME,
-                password: LEUMI_PASSWORD,
-                monthsBack: syncMonthsBack,
-                headless,
-              });
+    const cards = ['5585', '5544'];
+    const onCardFailure = new Map(
+      cards.map((last4) => [last4, startSource(`Leumi card ${last4}`)]),
+    );
+    console.log(
+      `Scraping Leumi cards ${cards.join(', ')} (UI, one login) for last ${syncMonthsBack} month(s)...`,
+    );
+    let cardResults;
+    try {
+      cardResults = await scrapeLeumiCardsUI({
+        username: LEUMI_USERNAME,
+        password: LEUMI_PASSWORD,
+        cards,
+        monthsBack: syncMonthsBack,
+        headless,
+      });
+    } catch (error) {
+      // e.g. the browser could not be launched
+      cardResults = cards.map((last4) => ({ last4, found: false, txns: [], error }));
+    }
 
-        if (cardResult.found && cardResult.txns.length) {
-          const account = { accountNumber: last4 };
-          const cardRows = cardResult.txns.map((txn) =>
-            mapTransactionToRow('Leumi', 'leumi', account, txn, 'Mine'),
-          );
-          allNewRows.push(...cardRows);
-          cardRowsCount += cardRows.length;
-          console.log(`Leumi card ${last4} (UI) scraped: ${cardRows.length} txns`);
-        } else {
-          console.warn(`Leumi card ${last4} (UI): card not found or no transactions extracted.`);
-        }
-      } catch (err) {
-        console.warn(`Leumi card ${last4} (UI) scrape failed:`, err?.message || err);
+    for (const { last4, found, txns, error } of cardResults) {
+      if (error) {
+        console.warn(`Leumi card ${last4} (UI) scrape failed:`, error?.message || error);
+        onCardFailure.get(last4)(error?.message || String(error));
+      } else if (found && txns.length) {
+        leumiCardTxns.push(...txns.map((txn) => ({ ...txn, last4 })));
+        const account = { accountNumber: last4 };
+        const cardRows = txns.map((txn) =>
+          mapTransactionToRow('Leumi', 'leumi', account, txn, 'Mine'),
+        );
+        allNewRows.push(...cardRows);
+        cardRowsCount += cardRows.length;
+        console.log(`Leumi card ${last4} (UI) scraped: ${cardRows.length} txns`);
+      } else {
+        console.warn(`Leumi card ${last4} (UI): card not found or no transactions extracted.`);
+        // An empty month is legitimate; a missing card is not
+        if (!found) onCardFailure.get(last4)('card not found');
       }
     }
   } else {
@@ -1272,8 +1452,14 @@ async function runSync(options = {}) {
       credentials: { username: LEUMI_USERNAME, password: LEUMI_PASSWORD },
       needsSmsPrompt: false,
       ownerLabel: 'Joint Bank',
+      onFailure: startSource('Leumi current account'),
       startDateOverride: bankStartDate || undefined,
-      filterTxn: ({ txn }) => {
+      // Leave the library enough time for the single reload of a stuck page
+      extraScraperOptions: { defaultTimeout: 60000, preparePage: prepareLeumiScraperPage },
+      filterTxn: ({ account, txn }) => {
+        // The sheet is in ILS only; the library also returns foreign currency accounts
+        if (account.currency && account.currency !== 'ILS') return false;
+
         const desc = `${txn.description || ''} ${txn.memo || ''}`;
         const normalized = desc.replace(/\s+/g, ' ').trim();
         const lower = normalized.toLowerCase();
@@ -1283,9 +1469,13 @@ async function runSync(options = {}) {
           return false;
         }
 
-        // Skip Leumi Visa consolidated charge on the 10th ("לאומי ויזה(כא)")
-        // This is the monthly total that already sums all card transactions.
-        if (/לאומי\s*ויזה.*\(כא\)/.test(normalized)) {
+        // Card charges (the monthly bill and immediate ones) are already in the card rows
+        if (isLeumiCardDebit(txn)) {
+          leumiCardDebits.push(txn);
+          return false;
+        }
+        if (maxConfigured && isMaxCardDebit(txn)) {
+          maxCardDebits.push(txn);
           return false;
         }
 
@@ -1295,6 +1485,16 @@ async function runSync(options = {}) {
     allNewRows.push(...leumiBankRows);
     bankRowsCount += leumiBankRows.length;
     console.log(`Leumi current account scraped: ${leumiBankRows.length} txns (after filtering card bills)`);
+
+    const unexplained = findUnexplainedLeumiDebits(leumiCardDebits, leumiCardTxns);
+    console.log(
+      `Leumi card debits in the account: ${leumiCardDebits.length} left out, ${leumiCardDebits.length - unexplained.length} matched to card transactions`,
+    );
+    for (const txn of unexplained) {
+      console.warn(
+        `WARNING: card debit of ${formatTransactionDate(txn.date)} (${txn.chargedAmount}) does not match the card transactions`,
+      );
+    }
   }
 
   // Max – Mine
@@ -1306,9 +1506,11 @@ async function runSync(options = {}) {
       credentials: { username: MAX_USERNAME, password: MAX_PASSWORD },
       needsSmsPrompt: true,
       ownerLabel: 'Mine',
-      startDateOverride: bankStartDate || undefined,
+      onFailure: startSource('Max (Mine)'),
+      startDateOverride: maxStartDate || undefined,
     });
     allNewRows.push(...maxRows);
+    allMaxRows.push(...maxRows);
     cardRowsCount += maxRows.length;
   } else {
     console.warn('Skipping Max (Mine) – credentials not set in .env');
@@ -1323,10 +1525,18 @@ async function runSync(options = {}) {
       credentials: { username: MAX_WIFE_USERNAME, password: MAX_WIFE_PASSWORD },
       needsSmsPrompt: true,
       ownerLabel: 'Hers',
-      startDateOverride: bankStartDate || undefined,
+      onFailure: startSource('Max (Hers)'),
+      startDateOverride: maxStartDate || undefined,
     });
     allNewRows.push(...maxWifeRows);
+    allMaxRows.push(...maxWifeRows);
     cardRowsCount += maxWifeRows.length;
+  }
+
+  for (const txn of findUnexplainedMaxDebits(maxCardDebits, allMaxRows)) {
+    console.warn(
+      `WARNING: Max debit of ${formatTransactionDate(txn.date)} (${txn.chargedAmount}) does not match the Max transactions`,
+    );
   }
 
   console.log(
@@ -1353,7 +1563,7 @@ async function runSync(options = {}) {
   let skipped = 0;
   const rowsToInsert = [];
 
-  for (const row of allNewRows) {
+  for (const row of numberRepeatedRows(allNewRows)) {
     const hash = row.Bank_Transaction_ID; // Transaction Hash = Date|Description|Amount
     if (!hash) continue;
 
@@ -1385,18 +1595,26 @@ async function runSync(options = {}) {
   console.log('');
   console.log('--- Sync summary ---');
   console.log(`Added ${added} new transactions, Skipped ${skipped} duplicates.`);
+  console.log(`Sources: ${attempted - failures.length} succeeded, ${failures.length} failed.`);
   console.log('--------------------');
-  console.log('Sync completed.');
-}
 
-module.exports = {
-  getGoogleDoc,
-  getOrCreateTransactionsSheet,
-  getOrCreateUserRulesSheet,
-  loadUserRules,
-  CATEGORY_LABELS,
-  USER_RULES_SHEET_TITLE,
-};
+  const exitCode = getSyncExitCode({ attempted, failures });
+  if (exitCode === EXIT_CODES.OK) {
+    console.log('Sync completed.');
+  } else {
+    for (const { source, reason } of failures) {
+      console.error(`FAILED: ${source} - ${reason}`);
+    }
+    if (!attempted) console.error('FAILED: no sources are configured in .env');
+    console.error(
+      exitCode === EXIT_CODES.PARTIAL
+        ? 'Sync completed with errors.'
+        : 'Sync failed: no source was scraped.',
+    );
+  }
+
+  return { added, skipped, attempted, failures, exitCode };
+}
 
 /**
  * One-off cleanup helper: re-apply CATEGORY_MAP to all existing rows in the sheet.
@@ -1414,11 +1632,11 @@ async function forceRecategorizeSheet() {
   let updated = 0;
 
   for (const row of rows) {
-    const description = row.Description || '';
+    const description = row.get('Description') || '';
     const newCategory = categorizeDescription(description);
 
-    if (row.Category !== newCategory) {
-      row.Category = newCategory;
+    if (row.get('Category') !== newCategory) {
+      row.set('Category', newCategory);
       // eslint-disable-next-line no-await-in-loop
       await row.save();
       updated += 1;
@@ -1443,47 +1661,36 @@ if (require.main === module) {
       const doc = await getGoogleDoc();
       const sheet = await getOrCreateTransactionsSheet(doc);
       const existingHashes = await getExistingTransactionHashes(sheet);
-      const existingBaseKeys = await getExistingBaseTransactionKeys(sheet);
 
-      const result =
-        leumiCardLast4 === '5585'
-          ? await scrapeLeumiCard5585({
-              username: LEUMI_USERNAME,
-              password: LEUMI_PASSWORD,
-              monthsBack: 6,
-            })
-          : await scrapeLeumiCard5544({
-              username: LEUMI_USERNAME,
-              password: LEUMI_PASSWORD,
-              monthsBack: 6,
-            });
+      const [result] = await scrapeLeumiCardsUI({
+        username: LEUMI_USERNAME,
+        password: LEUMI_PASSWORD,
+        cards: [leumiCardLast4],
+        monthsBack: 6,
+      });
+      if (result.error) throw result.error;
 
       if (!result.found) {
-        console.log(`Card ${leumiCardLast4} not found under "הכרטיסים בחשבון שלי".`);
+        console.error(`Card ${leumiCardLast4} not found under "הכרטיסים בחשבון שלי".`);
+        process.exitCode = EXIT_CODES.ALL_FAILED;
         return;
       }
 
       console.log(`Found ${result.txns.length} raw transactions for card ${leumiCardLast4} (UI).`);
 
       const account = { accountNumber: leumiCardLast4 };
-      const rows = result.txns.map((txn) =>
-        mapTransactionToRow('Leumi', 'leumi', account, txn, 'Mine'),
+      const rows = numberRepeatedRows(
+        result.txns.map((txn) => mapTransactionToRow('Leumi', 'leumi', account, txn, 'Mine')),
       );
 
       let added = 0;
       let skipped = 0;
       const toInsert = [];
       for (const row of rows) {
-        const baseKey = buildUniqueTransactionKey(row.Date, row.Description, row.Amount);
-        if (existingBaseKeys.has(baseKey)) {
-          skipped += 1;
-          continue;
-        }
         if (existingHashes.has(row.Bank_Transaction_ID)) {
           skipped += 1;
           continue;
         }
-        existingBaseKeys.add(baseKey);
         existingHashes.add(row.Bank_Transaction_ID);
         toInsert.push(row);
         added += 1;
@@ -1493,20 +1700,21 @@ if (require.main === module) {
       console.log(`Leumi ${leumiCardLast4} summary: Added ${added}, Skipped ${skipped}.`);
     })().catch((err) => {
       console.error('Fatal error during Leumi card sync:', err);
-      process.exit(1);
+      process.exit(EXIT_CODES.FATAL);
     });
   } else {
     const daysBack = parseDaysArg();
     const headless = process.argv.includes('--headless');
     runSync({ clearFirst, daysBack: daysBack ?? undefined, headless })
-    .then(() => {
+    .then(({ exitCode }) => {
+      process.exitCode = exitCode;
       if (clearFirst) {
         console.log('Re-sync after clear finished. Each transaction should appear exactly once.');
       }
     })
     .catch((err) => {
       console.error('Fatal error during sync:', err);
-      process.exit(1);
+      process.exit(EXIT_CODES.FATAL);
     });
   }
 }
@@ -1515,6 +1723,10 @@ module.exports = {
   runSync,
   getGoogleDoc,
   getOrCreateTransactionsSheet,
+  getOrCreateUserRulesSheet,
+  loadUserRules,
+  CATEGORY_LABELS,
+  USER_RULES_SHEET_TITLE,
   getExistingTransactionHashes,
   getTransactionHash,
   categorizeDescription,
@@ -1522,5 +1734,23 @@ module.exports = {
   normalizeAmountValue,
   buildUniqueTransactionKey,
   normalizeDescriptionForRules,
+  isSplitRow,
+  matchUserRule,
+  pickCategory,
+  scrapeBank,
+  scrapeLeumiCardsUI,
+  scrapeLeumiCardOnPage,
+  selectLeumiCard,
+  readLeumiCardTables,
+  parseLeumiCardTables,
+  numberRepeatedRows,
+  isLeumiCardDebit,
+  findUnexplainedLeumiDebits,
+  isMaxCardDebit,
+  findUnexplainedMaxDebits,
+  mapTransactionToRow,
+  loginToLeumi,
+  waitForLeumiAccountPage,
+  prepareLeumiScraperPage,
 };
 

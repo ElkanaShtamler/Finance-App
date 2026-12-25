@@ -10,6 +10,11 @@ import {
 } from 'lucide-react';
 import { fetchSheetRows } from '../services/sheetService';
 import {
+  CATEGORY_OPTIONS,
+  NON_CASHFLOW_CATEGORY,
+  buildMonthlyAggregation,
+} from '../services/aggregation';
+import {
   BarChart,
   Bar,
   ResponsiveContainer,
@@ -23,128 +28,6 @@ const CURRENCY_FORMATTER = new Intl.NumberFormat(undefined, {
   currency: 'ILS',
   maximumFractionDigits: 2,
 });
-
-// Desired display order of expense categories (without 'הכנסות')
-const CATEGORY_ORDER = [
-  'הוצאות משתנות',
-  'סופר',
-  'אוכל בחוץ',
-  'רכב',
-  'תחבורה ציבורית',
-  'פנאי',
-  'ביגוד והנעלה',
-  'הוצאות קבועות',
-];
-
-// Options available when editing a transaction category (includes income)
-const CATEGORY_OPTIONS = [...CATEGORY_ORDER, 'הכנסות'];
-
-function buildMonthlyAggregation(rows) {
-  const monthByKey = new Map();
-  const allCategories = new Set();
-  const now = new Date();
-  const endOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    23,
-    59,
-    59,
-    999,
-  );
-
-  function getFinancialMonthMeta(date) {
-    let year = date.getFullYear();
-    let monthIndex = date.getMonth(); // 0-11
-    const day = date.getDate();
-    if (day < 10) {
-      monthIndex -= 1;
-      if (monthIndex < 0) {
-        monthIndex = 11;
-        year -= 1;
-      }
-    }
-    const key = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
-    const startDate = new Date(year, monthIndex, 10, 0, 0, 0, 0);
-    const endDate = new Date(year, monthIndex + 1, 9, 23, 59, 59, 999);
-    const label = startDate.toLocaleString(undefined, {
-      month: 'long',
-      year: 'numeric',
-    }); // e.g. "אפריל 2025"
-    return { key, year, monthIndex, startDate, endDate, label };
-  }
-
-  for (const row of rows) {
-    const d = row.date instanceof Date ? row.date : null;
-    if (!d || Number.isNaN(d.getTime())) continue;
-    // Ignore future transactions – only current and past months
-    if (d > endOfToday) continue;
-
-    const { key, year, monthIndex, startDate, endDate, label } =
-      getFinancialMonthMeta(d);
-
-    let month = monthByKey.get(key);
-    if (!month) {
-      month = {
-        key,
-        year,
-        monthIndex,
-        label,
-        startDate,
-        endDate,
-        income: 0,
-        expenses: 0, // negative sum
-        categories: new Map(), // name -> { name, total, transactions }
-      };
-      monthByKey.set(key, month);
-    }
-
-    const amount = row.amount ?? 0;
-    if (amount > 0) {
-      month.income += amount;
-    } else if (amount < 0) {
-      month.expenses += amount;
-    }
-
-    const categoryName = row.category || 'הוצאות משתנות';
-    if (categoryName !== 'הכנסות') {
-      allCategories.add(categoryName);
-    }
-
-    // Per-category aggregation:
-    // - תמיד שומרים את העסקה במערך transactions של הקטגוריה
-    // - totals:
-    //   * עבור הוצאות – סכום החיובים (amount < 0, בערך מוחלט)
-    //   * עבור "הכנסות" – סכום ההכנסות (amount > 0)
-    let cat = month.categories.get(categoryName);
-    if (!cat) {
-      cat = { name: categoryName, total: 0, transactions: [] };
-      month.categories.set(categoryName, cat);
-    }
-    if (amount < 0 && categoryName !== 'הכנסות') {
-      cat.total += Math.abs(amount);
-    } else if (amount > 0 && categoryName === 'הכנסות') {
-      cat.total += amount;
-    }
-    cat.transactions.push(row);
-  }
-
-  const months = Array.from(monthByKey.values()).sort((a, b) => {
-    if (a.year !== b.year) return b.year - a.year;
-    return b.monthIndex - a.monthIndex;
-  });
-
-  const categories = Array.from(allCategories).sort((a, b) => {
-    const ia = CATEGORY_ORDER.indexOf(a);
-    const ib = CATEGORY_ORDER.indexOf(b);
-    const sa = ia === -1 ? Number.MAX_SAFE_INTEGER : ia;
-    const sb = ib === -1 ? Number.MAX_SAFE_INTEGER : ib;
-    if (sa !== sb) return sa - sb;
-    return a.localeCompare(b, undefined, { sensitivity: 'base' });
-  });
-
-  return { months, monthByKey, categories };
-}
 
 function getWeekIndexForDate(date, month) {
   if (!date || !month || !month.startDate) return null;
@@ -298,6 +181,9 @@ export default function Dashboard() {
     () => goToMonthByOffset(-1),
     [goToMonthByOffset],
   );
+
+  // Only categories with activity this month; there are too many to list empty ones
+  const visibleCategories = categories.filter((name) => selectedMonth?.categories.has(name));
 
   const incomeThisMonth = selectedMonth?.income ?? 0;
   const expensesThisMonth = selectedMonth?.expenses ?? 0; // negative sum
@@ -887,7 +773,8 @@ export default function Dashboard() {
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:gap-4">
-              {categories.map((categoryName) => {
+              {visibleCategories.map((categoryName) => {
+                const isNonCashflow = categoryName === NON_CASHFLOW_CATEGORY;
                 const month = selectedMonth;
                 const catData =
                   month?.categories.get(categoryName) || {
@@ -896,7 +783,7 @@ export default function Dashboard() {
                     transactions: [],
                   };
                 const share =
-                  totalExpensesAbs > 0 && catData.total
+                  !isNonCashflow && totalExpensesAbs > 0 && catData.total
                     ? Math.round((catData.total / totalExpensesAbs) * 100)
                     : 0;
                 const avg =
@@ -959,7 +846,11 @@ export default function Dashboard() {
                           {categoryName}
                         </span>
                         <span className="text-[11px] text-white/60 whitespace-nowrap">
-                          {share > 0 ? `${share}% of spend` : '—'}
+                          {isNonCashflow
+                            ? 'לא נכלל בסיכומים'
+                            : share > 0
+                              ? `${share}% of spend`
+                              : '—'}
                         </span>
                       </div>
                       <p className="mt-2 text-lg font-semibold text-rose-200">
@@ -1260,7 +1151,7 @@ export default function Dashboard() {
                   </div>
                 );
               })}
-              {!categories.length && (
+              {!visibleCategories.length && (
                 <div className="glass-card p-6 text-sm text-white/60">
                   No categorized data yet. Once transactions are synced and
                   categorized, categories will appear here.

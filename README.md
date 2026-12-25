@@ -88,16 +88,30 @@ What it does (high level):
   - Credit cards `5585` and `5544` via Puppeteer (UI scraping).
   - The **current account (עובר ושב)** via `israeli-bank-scrapers`, while:
     - Skipping `חיוב כרטיס` / `חיוב אשראי` rows.
-    - Skipping the consolidated `לאומי ויזה(כא)` debit on the 10th (to avoid double counting).
+    - Skipping `לאומי ויזה` debits (the monthly bill and immediate charges), which the card rows already list in detail. `מקס איט` debits are skipped the same way when Max is configured. Debits that do not match the card rows are reported as warnings.
 - Logs into **Max** (yours + wife’s) via `israeli-bank-scrapers`.
 - Normalizes and categorizes each transaction, assigns:
   - `Owner`, `Account_Name`, `User_Name` (based on card last 4 / source).
-  - `Category` using `User_Rules` first, then keyword/category rules.
+  - `Category`: money in is `הכנסות`; money out uses `User_Rules` first, then keyword/category rules.
 - Deduplicates using `Date + Description + Amount + User_Name` hash.
 - Writes everything into the `Transactions` sheet and prints a summary:
   - `Added X new transactions, Skipped Y duplicates`.
 
 You can add the `--clear` flag to completely clear the `Transactions` tab first if you want a full clean resync (be careful with this in production).
+
+---
+
+### Daily run, logs and exit codes
+
+`daily_sync.bat` syncs the last 7 days and writes a separate log for each run to `logs/sync_<date>_<time>.log`.
+It returns the exit code of `sync.js`, so Task Scheduler shows it under "Last Run Result":
+
+| Code | Meaning |
+|---|---|
+| `0` | All sources synced |
+| `1` | Fatal error (for example, Google Sheets unavailable) |
+| `2` | Some sources failed, the rest were synced |
+| `3` | Every source failed, or none is configured |
 
 ---
 
@@ -112,7 +126,9 @@ node updateCategories.js
 This script:
 
 - Loads the current `User_Rules` from the sheet.
-- Applies your rules to all rows.
+- Applies your rules to all rows. An exact merchant wins, then the longest rule that matches whole words.
+- Without a matching rule, keeps any specific category a row already has.
+- Never changes split rows or rows in `לא תזרימי` (left out of all totals).
 - Applies default category logic (including automatic `הכנסות` for positive amounts).
 - Uses **batch updates** (`values:batchUpdate`) to avoid Google Sheets quota issues.
 
