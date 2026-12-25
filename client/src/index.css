@@ -1,31 +1,45 @@
 @import "tailwindcss";
 
 @theme {
-  --color-glass: rgba(255, 255, 255, 0.08);
-  --color-glass-card: rgba(255, 255, 255, 0.12);
-  --border-glass: rgba(255, 255, 255, 0.18);
+  --font-sans: "Segoe UI", -apple-system, "Heebo", "Assistant", Roboto, Arial, sans-serif;
+  --color-page: #f3f4f9;
+  --color-card: #ffffff;
+  --color-line: #e4e6f0;
+  --color-ink: #1c1f3b;
+  --color-muted: #5d6180;
+  --color-brand: #4a4fd0;
+  --color-brand-soft: #ecedfb;
+  --color-spend: #e8743b;
+  --color-good: #0d7a55;
+  --color-good-soft: #e3f4ec;
+  --color-bad: #c02f45;
+  --color-bad-soft: #fcebee;
 }
 
 @layer base {
   body {
-    @apply antialiased text-white min-h-screen overflow-x-hidden;
+    @apply min-h-screen bg-page font-sans text-ink antialiased;
+  }
+  button {
+    @apply cursor-pointer disabled:cursor-default;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-brand;
   }
 }
 
 @layer components {
-  .glass-card {
-    background: rgba(255, 255, 255, 0.1);
-    backdrop-filter: blur(24px);
-    -webkit-backdrop-filter: blur(24px);
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    border-radius: 1rem;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+  .card {
+    @apply rounded-3xl bg-card shadow-[0_1px_2px_rgba(28,31,59,0.05),0_6px_20px_rgba(28,31,59,0.05)];
   }
-  .glass-panel {
-    background: rgba(255, 255, 255, 0.05);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 0.75rem;
+  .field {
+    @apply w-full rounded-xl border border-line bg-card px-3 py-2.5 text-base text-ink;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
   }
 }

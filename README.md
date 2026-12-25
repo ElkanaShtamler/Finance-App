@@ -13,7 +13,8 @@ The backend syncs transactions from Leumi (credit cards + current account) and M
   - `cleanupDuplicates.js` – helper script for removing old duplicates if needed.
   - `rulesServer.js` – small Express server that the UI calls to change categories / split transactions and update Google Sheets + `User_Rules`.
 - **Frontend (React + Vite)** – `client/`
-  - `src/pages/Dashboard.jsx` – main dashboard screen (months, categories, drill-down, edit/split UI).
+  - `src/pages/Dashboard.jsx` – main screen (month picker and the three tabs: cash flow, transactions, trends).
+  - `src/services/cashflow.js` – what is left to spend this month, with expected recurring income and bills.
   - Other standard Vite/React/Tailwind files.
 
 ---

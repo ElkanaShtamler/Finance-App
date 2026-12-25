@@ -33,6 +33,28 @@ const CATEGORY_ORDER = [
 // Options available when editing a transaction category (includes income)
 export const CATEGORY_OPTIONS = [...CATEGORY_ORDER, 'הכנסות'];
 
+/** The month runs from the 10th to the 9th and is named after the month it starts in. */
+export function getFinancialMonthMeta(date) {
+  let year = date.getFullYear();
+  let monthIndex = date.getMonth(); // 0-11
+  const day = date.getDate();
+  if (day < 10) {
+    monthIndex -= 1;
+    if (monthIndex < 0) {
+      monthIndex = 11;
+      year -= 1;
+    }
+  }
+  const key = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+  const startDate = new Date(year, monthIndex, 10, 0, 0, 0, 0);
+  const endDate = new Date(year, monthIndex + 1, 9, 23, 59, 59, 999);
+  const label = startDate.toLocaleString('he-IL', {
+    month: 'long',
+    year: 'numeric',
+  }); // e.g. "אפריל 2025"
+  return { key, year, monthIndex, startDate, endDate, label };
+}
+
 export function buildMonthlyAggregation(rows) {
   const monthByKey = new Map();
   const allCategories = new Set();
@@ -46,27 +68,6 @@ export function buildMonthlyAggregation(rows) {
     59,
     999,
   );
-
-  function getFinancialMonthMeta(date) {
-    let year = date.getFullYear();
-    let monthIndex = date.getMonth(); // 0-11
-    const day = date.getDate();
-    if (day < 10) {
-      monthIndex -= 1;
-      if (monthIndex < 0) {
-        monthIndex = 11;
-        year -= 1;
-      }
-    }
-    const key = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
-    const startDate = new Date(year, monthIndex, 10, 0, 0, 0, 0);
-    const endDate = new Date(year, monthIndex + 1, 9, 23, 59, 59, 999);
-    const label = startDate.toLocaleString(undefined, {
-      month: 'long',
-      year: 'numeric',
-    }); // e.g. "אפריל 2025"
-    return { key, year, monthIndex, startDate, endDate, label };
-  }
 
   for (const row of rows) {
     const d = row.date instanceof Date ? row.date : null;
